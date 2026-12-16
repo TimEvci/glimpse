@@ -626,16 +626,6 @@ impl<B: Backend> Vm<B> {
         let mem = std::fs::File::create(dir.join("mem.raw")).expect("mem.raw");
         mem.set_len(RAM_SIZE as u64).expect("set_len");
         let ram = unsafe { std::slice::from_raw_parts(self.ram, RAM_SIZE) };
-        let mut written = 0;
-        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
-            let words: &[u64] =
-                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
-            if words.iter().any(|&w| w != 0) {
-                mem.write_all_at(chunk, (k * CHUNK) as u64)
-                    .expect("write mem");
-                written += 1;
-            }
-        }
         let mut state = self.cpu_state();
         let gic = self.gic.save();
         state.push(gic.len() as u64);
@@ -644,18 +634,9 @@ impl<B: Backend> Vm<B> {
         let mut world = sha256::Sha256::new();
         world.update(B::ID.as_bytes());
         world.update(&bytes);
-        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
-            let words: &[u64] =
-                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
-            if words.iter().any(|&w| w != 0) {
-                let h = words
-                    .iter()
-                    .fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| {
-                        (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29)
-                    });
-                world.update(&h.to_le_bytes());
-            }
-        }
+        let written = write_and_hash_ram(ram, &mut world, |buf, off| {
+            mem.write_all_at(buf, off).expect("write mem");
+        });
         std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex()))
             .expect("world.txt");
         std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
@@ -667,6 +648,39 @@ impl<B: Backend> Vm<B> {
             (written * CHUNK) >> 20
         );
     }
+}
+
+fn write_and_hash_ram(
+    ram: &[u8],
+    world: &mut sha256::Sha256,
+    mut write_at: impl FnMut(&[u8], u64),
+) -> usize {
+    assert_eq!(ram.len() % CHUNK, 0);
+    assert_eq!(ram.as_ptr() as usize % std::mem::align_of::<u64>(), 0);
+    let mut written = 0usize;
+    let mut run_start: Option<usize> = None;
+    for (k, chunk) in ram.chunks(CHUNK).enumerate() {
+        let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+        if words.iter().any(|&w| w != 0) {
+            let h = words
+                .iter()
+                .fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| {
+                    (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29)
+                });
+            world.update(&h.to_le_bytes());
+            written += 1;
+            if run_start.is_none() {
+                run_start = Some(k);
+            }
+        } else if let Some(start) = run_start.take() {
+            write_at(&ram[start * CHUNK..k * CHUNK], (start * CHUNK) as u64);
+        }
+    }
+    if let Some(start) = run_start {
+        let end = ram.len() / CHUNK;
+        write_at(&ram[start * CHUNK..end * CHUNK], (start * CHUNK) as u64);
+    }
+    written
 }
 
 fn map_snapshot(dir: &Path) -> *mut u8 {
@@ -1258,5 +1272,144 @@ fn case_run(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_two_pass(
+        ram: &[u8],
+        backend_id: &str,
+        state_bytes: &[u8],
+        mem_path: &Path,
+    ) -> (usize, String) {
+        let mem = std::fs::File::create(mem_path).expect("ref mem.raw");
+        mem.set_len(ram.len() as u64).expect("ref set_len");
+        let mut written = 0usize;
+        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
+            let words: &[u64] =
+                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            if words.iter().any(|&w| w != 0) {
+                mem.write_all_at(chunk, (k * CHUNK) as u64)
+                    .expect("ref write");
+                written += 1;
+            }
+        }
+        let mut world = sha256::Sha256::new();
+        world.update(backend_id.as_bytes());
+        world.update(state_bytes);
+        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
+            let words: &[u64] =
+                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            if words.iter().any(|&w| w != 0) {
+                let h = words
+                    .iter()
+                    .fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| {
+                        (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29)
+                    });
+                world.update(&h.to_le_bytes());
+            }
+        }
+        (written, world.hex())
+    }
+
+    #[test]
+    fn coalesced_single_pass_matches_two_pass() {
+        let num_chunks = 16usize;
+        let words_per_chunk = CHUNK / 8;
+        let mut ram_words = vec![0u64; num_chunks * words_per_chunk];
+
+        // Non-zero runs: [1..2] (1 chunk), [4..8] (4 chunks), [10..12] (2 chunks), [13..16] (trailing 3 chunks).
+        // Zero holes at chunks: 0, 2, 3, 8, 9, 12.
+        let non_zero_chunks = [1usize, 4, 5, 6, 7, 10, 11, 13, 14, 15];
+        for &k in &non_zero_chunks {
+            let base = k * words_per_chunk;
+            ram_words[base] =
+                (k as u64).wrapping_mul(0x1234_5678_9abc_def1) ^ 0xa5a5_5a5a_f0f0_0f0f;
+            ram_words[base + words_per_chunk - 1] = 0xdead_beef_0000_0000 | (k as u64);
+        }
+        let ram: &[u8] = unsafe {
+            std::slice::from_raw_parts(ram_words.as_ptr().cast::<u8>(), num_chunks * CHUNK)
+        };
+
+        let backend_id = "hvf-arm64";
+        let state_bytes: Vec<u8> = (0..120u8).collect();
+
+        let tmp = std::env::temp_dir().join(format!("glimpse-snap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let ref_path = tmp.join("ref.raw");
+        let opt_path = tmp.join("opt.raw");
+
+        let (ref_written, ref_hash) = reference_two_pass(ram, backend_id, &state_bytes, &ref_path);
+
+        let opt_mem = std::fs::File::create(&opt_path).expect("opt mem.raw");
+        opt_mem.set_len(ram.len() as u64).expect("opt set_len");
+        let mut world = sha256::Sha256::new();
+        world.update(backend_id.as_bytes());
+        world.update(&state_bytes);
+        let mut write_calls: Vec<(u64, usize)> = Vec::new();
+        let opt_written = write_and_hash_ram(ram, &mut world, |buf, off| {
+            write_calls.push((off, buf.len()));
+            opt_mem.write_all_at(buf, off).expect("opt write");
+        });
+        let opt_hash = world.hex();
+
+        assert_eq!(opt_written, ref_written);
+        assert_eq!(opt_written, non_zero_chunks.len());
+        assert_eq!(opt_hash, ref_hash);
+        // Must coalesce contiguous runs into exactly 4 writes rather than 10 per-chunk writes.
+        assert_eq!(
+            write_calls,
+            vec![
+                (CHUNK as u64, CHUNK),
+                ((4 * CHUNK) as u64, 4 * CHUNK),
+                ((10 * CHUNK) as u64, 2 * CHUNK),
+                ((13 * CHUNK) as u64, 3 * CHUNK),
+            ]
+        );
+
+        let ref_meta = std::fs::metadata(&ref_path).expect("ref metadata");
+        let opt_meta = std::fs::metadata(&opt_path).expect("opt metadata");
+        assert_eq!(opt_meta.len(), ref_meta.len());
+        assert_eq!(opt_meta.len(), (num_chunks * CHUNK) as u64);
+        assert_eq!(
+            std::fs::read(&opt_path).expect("read opt"),
+            std::fs::read(&ref_path).expect("read ref")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn coalesced_edge_cases_all_zero_and_all_nonzero() {
+        let num_chunks = 4usize;
+        let words_per_chunk = CHUNK / 8;
+
+        // All-zero RAM: 0 writes, 0 non-zero chunks.
+        let zero_words = vec![0u64; num_chunks * words_per_chunk];
+        let zero_ram: &[u8] = unsafe {
+            std::slice::from_raw_parts(zero_words.as_ptr().cast::<u8>(), num_chunks * CHUNK)
+        };
+        let mut w_zero = sha256::Sha256::new();
+        let mut zero_calls = 0usize;
+        let n_zero = write_and_hash_ram(zero_ram, &mut w_zero, |_, _| zero_calls += 1);
+        assert_eq!(n_zero, 0);
+        assert_eq!(zero_calls, 0);
+        assert_eq!(w_zero.hex(), sha256::hex(b""));
+
+        // All non-zero RAM: single coalesced write covering the entire buffer.
+        let full_words = vec![1u64; num_chunks * words_per_chunk];
+        let full_ram: &[u8] = unsafe {
+            std::slice::from_raw_parts(full_words.as_ptr().cast::<u8>(), num_chunks * CHUNK)
+        };
+        let mut w_full = sha256::Sha256::new();
+        let mut full_calls: Vec<(u64, usize)> = Vec::new();
+        let n_full = write_and_hash_ram(full_ram, &mut w_full, |buf, off| {
+            full_calls.push((off, buf.len()));
+        });
+        assert_eq!(n_full, num_chunks);
+        assert_eq!(full_calls, vec![(0, num_chunks * CHUNK)]);
     }
 }

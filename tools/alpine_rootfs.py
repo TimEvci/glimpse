@@ -1,16 +1,59 @@
-import os, struct, subprocess, sys, urllib.request
+import io, os, struct, subprocess, sys, tarfile, urllib.request, zlib
 
 ALPINE = sys.argv[1]
 OUT = sys.argv[2]
 ROOTS = [a for a in sys.argv[3:] if ":" not in a]
 PICKS = [a.split(":", 1) for a in sys.argv[3:] if ":" in a]
-MIRROR = "https://dl-cdn.alpinelinux.org/alpine/latest-stable"
+MIRROR = os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine/latest-stable")
+
+
+def extract_apkindex(archive_path):
+    with open(archive_path, "rb") as f:
+        rem = f.read()
+    while rem:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw = decomp.decompress(rem) + decomp.flush()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+            for member in tar.getmembers():
+                if os.path.basename(member.name) == "APKINDEX":
+                    extracted = tar.extractfile(member)
+                    if extracted is not None:
+                        return extracted.read()
+        rem = decomp.unused_data
+    raise RuntimeError(f"APKINDEX not found in {archive_path}")
+
+
+def ensure_index(repo):
+    idx_dir = os.path.join(ALPINE, f"idx-{repo}")
+    idx_file = os.path.join(idx_dir, "APKINDEX")
+    if os.path.exists(idx_file):
+        return idx_file
+    os.makedirs(idx_dir, exist_ok=True)
+    archive = os.path.join(idx_dir, "APKINDEX.tar.gz")
+    part = archive + ".part"
+    url = f"{MIRROR}/{repo}/aarch64/APKINDEX.tar.gz"
+    try:
+        urllib.request.urlretrieve(url, part)
+        os.replace(part, archive)
+    except Exception:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+    data = extract_apkindex(archive)
+    idx_part = idx_file + ".part"
+    with open(idx_part, "wb") as f:
+        f.write(data)
+    os.replace(idx_part, idx_file)
+    return idx_file
 
 
 def index():
     pkgs, provides = {}, {}
     for repo in ("main", "community"):
-        for block in open(os.path.join(ALPINE, f"idx-{repo}", "APKINDEX")).read().split("\n\n"):
+        idx_file = ensure_index(repo)
+        with open(idx_file, encoding="utf-8") as f:
+            content = f.read()
+        for block in content.split("\n\n"):
             f = {}
             for line in block.splitlines():
                 if len(line) > 2 and line[1] == ":":
