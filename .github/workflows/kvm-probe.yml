@@ -4,9 +4,14 @@ on:
   push:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   arm64-native:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Look for /dev/kvm
@@ -23,6 +28,7 @@ jobs:
 
   arm64-nested-in-qemu:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Install QEMU
@@ -44,6 +50,7 @@ jobs:
 
   x86-native:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Probe KVM
@@ -55,6 +62,7 @@ jobs:
 
   macos-hypervisor:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Look for Hypervisor.framework support
