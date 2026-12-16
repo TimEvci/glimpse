@@ -1,0 +1,20 @@
+Clock: real (the guest waits in real time, like a browser today)
+   sleep |    guest saw |    wall time
+    1 ms |     1.512 ms |     1.528 ms
+   16 ms |    24.018 ms |    24.023 ms
+  100 ms |   110.108 ms |   110.124 ms
+     1 s |  1008.064 ms |  1008.080 ms
+
+Clock: jump (Glimpse moves the guest clock to the timer deadline)
+   sleep |    guest saw |    late by (max) |  wall (median) |      speedup | exits
+    1 ms |     1.001 ms |           2.3 µs |         3.0 µs |         333x |     1
+   16 ms |    16.001 ms |           1.1 µs |         2.9 µs |        5485x |     1
+  100 ms |   100.001 ms |           0.9 µs |         2.9 µs |       34282x |     1
+     1 s |  1000.001 ms |           0.9 µs |         3.0 µs |      338066x |     1
+   1 min | 60000.001 ms |           0.9 µs |         2.9 µs |    20569078x |     1
+     1 h | 3600000.001 ms |           0.8 µs |         2.9 µs |  1234144669x |     1
+     1 d | 86400000.001 ms |           0.9 µs |         3.0 µs | 29208924949x |     1
+
+Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 13.5 ms. Speedup 4258x.
+
+All clock-jump claims hold.
