@@ -13,6 +13,8 @@ mod case;
 mod gic;
 #[path = "../json.rs"]
 mod json;
+#[path = "../memscan.rs"]
+mod memscan;
 #[path = "../sha256.rs"]
 mod sha256;
 #[path = "../sysregs.rs"]
@@ -31,6 +33,8 @@ use backend::{
 
 #[cfg(target_os = "macos")]
 type Platform = hvf::Hvf;
+#[cfg(all(test, not(target_os = "macos")))]
+type Platform = tests::MockBackend;
 
 mod os {
     use std::ffi::c_void;
@@ -1079,6 +1083,7 @@ struct Branch {
     memory_hits: std::collections::BTreeMap<String, usize>,
 }
 
+#[cfg(test)]
 fn count(hay: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() {
         return 0;
@@ -1163,8 +1168,29 @@ fn case_run(args: &[String]) -> ExitCode {
     let mut vm = Vm::<Platform>::new(map_snapshot(&dir), Clock::Jump, process_start);
     vm.quiet = true;
 
+    let branch_specs = c.branch_lines();
+    let mut all_needles = Vec::new();
+    for (name, _) in &branch_specs {
+        for n in c.memory_needles(name) {
+            if !n.is_empty() {
+                all_needles.push(n);
+            }
+        }
+    }
+    let snapshot_index = if all_needles.is_empty() {
+        None
+    } else {
+        let f = std::fs::File::open(dir.join("mem.raw")).expect("open mem.raw");
+        Some(memscan::SnapshotIndex::build(
+            &f,
+            RAM_SIZE,
+            CHUNK,
+            &all_needles,
+        ))
+    };
+
     let mut branches: Vec<(String, Branch)> = Vec::new();
-    for (i, (name, lines)) in c.branch_lines().into_iter().enumerate() {
+    for (i, (name, lines)) in branch_specs.into_iter().enumerate() {
         let t0 = Instant::now();
         if i > 0 {
             vm.cpu.unmap_ram(RAM_BASE, RAM_SIZE);
@@ -1179,7 +1205,17 @@ fn case_run(args: &[String]) -> ExitCode {
         vm.captured.clear();
         vm.done = false;
         vm.stats = Stats::default();
+        let branch_needles = c.memory_needles(&name);
+        let track_memory = branch_needles.iter().any(|n| !n.is_empty());
+        if track_memory {
+            vm.cpu.track_dirty(RAM_BASE, RAM_SIZE, CHUNK);
+        }
         let result = vm.run();
+        let dirty = if track_memory {
+            vm.cpu.take_dirty()
+        } else {
+            Vec::new()
+        };
         let mut b = Branch {
             obs: Default::default(),
             console: Vec::new(),
@@ -1220,15 +1256,14 @@ fn case_run(args: &[String]) -> ExitCode {
                 b.errors.push(l.clone());
             }
         }
-        let ram = unsafe { std::slice::from_raw_parts(vm.ram, RAM_SIZE) };
-        for needle in c.memory_needles(&name) {
-            let latin1 = count(ram, needle.as_bytes());
-            let utf16: Vec<u8> = needle
-                .encode_utf16()
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-            b.memory_hits
-                .insert(needle.clone(), latin1 + count(ram, &utf16));
+        if let Some(index) = &snapshot_index
+            && track_memory
+        {
+            b.memory_hits = unsafe { index.count_branch(vm.ram, &dirty, &branch_needles) };
+        } else {
+            for needle in &branch_needles {
+                b.memory_hits.insert(needle.clone(), 0);
+            }
         }
         branches.push((name, b));
     }
@@ -1278,6 +1313,266 @@ fn case_run(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Simulated guest event for testing dirty-page tracking and exit-count invariance.
+    enum MockStep {
+        /// Guest writes bytes to `addr` (with optional ISV=0 simulating SIMD/multi-reg store).
+        GuestWrite {
+            addr: u64,
+            bytes: Vec<u8>,
+            isv: bool,
+        },
+        /// Guest reads `DEV` command register (0x0a00_0000), finishing when `DONE` is returned.
+        DevRead,
+    }
+
+    pub struct MockBackend {
+        host_ram: *mut u8,
+        ram_guest: u64,
+        ram_size: usize,
+        dirty_guest: u64,
+        dirty_size: usize,
+        dirty_chunk: usize,
+        dirty_bitmap: Option<Vec<u64>>,
+        protect_calls: usize,
+        write_faults: usize,
+        pc: u64,
+        steps: VecDeque<MockStep>,
+    }
+
+    impl Backend for MockBackend {
+        const ID: &'static str = "mock-test";
+
+        fn new() -> Self {
+            MockBackend {
+                host_ram: std::ptr::null_mut(),
+                ram_guest: 0,
+                ram_size: 0,
+                dirty_guest: 0,
+                dirty_size: 0,
+                dirty_chunk: 0,
+                dirty_bitmap: None,
+                protect_calls: 0,
+                write_faults: 0,
+                pc: 0x1000,
+                steps: VecDeque::new(),
+            }
+        }
+
+        fn map_ram(&mut self, host: *mut u8, guest: u64, size: usize) {
+            self.host_ram = host;
+            self.ram_guest = guest;
+            self.ram_size = size;
+        }
+
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {
+            self.dirty_bitmap = None;
+        }
+
+        fn track_dirty(&mut self, guest: u64, size: usize, chunk_size: usize) {
+            self.protect_calls += 1;
+            self.dirty_guest = guest;
+            self.dirty_size = size;
+            self.dirty_chunk = chunk_size;
+            self.dirty_bitmap = Some(vec![0u64; (size / chunk_size).div_ceil(64)]);
+        }
+
+        fn take_dirty(&mut self) -> Vec<u64> {
+            self.dirty_bitmap.take().unwrap_or_default()
+        }
+
+        fn reg(&self, r: u32) -> u64 {
+            if r == REG_PC { self.pc } else { 0 }
+        }
+        fn set_reg(&mut self, r: u32, v: u64) {
+            if r == REG_PC {
+                self.pc = v;
+            }
+        }
+        fn sys_reg(&self, _id: u16) -> Option<u64> {
+            Some(0)
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            true
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            24_000_000
+        }
+        fn guest_counter(&self) -> u64 {
+            0
+        }
+        fn set_guest_counter(&mut self, _ticks: u64) {}
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+
+        fn run(&mut self) -> Exit {
+            loop {
+                match self.steps.pop_front() {
+                    Some(MockStep::GuestWrite { addr, bytes, isv }) => {
+                        // Mirror Hvf::decode: check guest RAM range + WnR BEFORE ISV bit,
+                        // handle dirty write fault internally without stepping PC or returning an Exit.
+                        let fault_bits = (0x24u64 << 26) | ((isv as u64) << 24) | (1u64 << 6);
+                        if let Some(bm) = &mut self.dirty_bitmap
+                            && (self.dirty_guest..self.dirty_guest + self.dirty_size as u64)
+                                .contains(&addr)
+                            && fault_bits & (1 << 6) != 0
+                        {
+                            let pc_before = self.pc;
+                            let start_chunk =
+                                ((addr - self.dirty_guest) as usize) / self.dirty_chunk;
+                            let end_chunk = ((addr - self.dirty_guest) as usize
+                                + bytes.len().saturating_sub(1))
+                                / self.dirty_chunk;
+                            for c in start_chunk..=end_chunk {
+                                if bm[c / 64] & (1u64 << (c % 64)) == 0 {
+                                    bm[c / 64] |= 1u64 << (c % 64);
+                                    self.protect_calls += 1;
+                                    self.write_faults += 1;
+                                }
+                            }
+                            assert_eq!(self.pc, pc_before, "dirty fault must not step PC");
+                        }
+                        let off = (addr - self.ram_guest) as usize;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                self.host_ram.add(off),
+                                bytes.len(),
+                            );
+                        }
+                        self.pc += 4;
+                    }
+                    Some(MockStep::DevRead) => {
+                        return Exit::Mmio {
+                            addr: DEV,
+                            size: 8,
+                            write: None,
+                        };
+                    }
+                    None => return Exit::Canceled,
+                }
+            }
+        }
+
+        fn complete(&mut self, _value: u64) {
+            self.pc += 4;
+        }
+    }
+
+    #[test]
+    fn dirty_faults_do_not_inflate_vm_exits_and_no_needles_has_zero_overhead() {
+        let size = 16 * CHUNK;
+        let mut ram_plain = vec![0u8; size];
+        let mut ram_tracked = vec![0u8; size];
+
+        let run_case = |ram: &mut [u8], enable_tracking: bool| -> (u64, usize, usize, Vec<u64>) {
+            let mut vm = Vm::<MockBackend>::new(ram.as_mut_ptr(), Clock::Jump, Instant::now());
+            vm.cpu.map_ram(ram.as_mut_ptr(), RAM_BASE, size);
+            vm.cpu.steps.push_back(MockStep::GuestWrite {
+                addr: RAM_BASE + (2 * CHUNK + 16) as u64,
+                bytes: b"4242424242424242".to_vec(),
+                isv: false, // SIMD/multi-register store without ISV bit
+            });
+            vm.cpu.steps.push_back(MockStep::GuestWrite {
+                addr: RAM_BASE + (5 * CHUNK - 4) as u64,
+                bytes: b"secret-token".to_vec(),
+                isv: true,
+            });
+            vm.cpu.steps.push_back(MockStep::DevRead);
+
+            if enable_tracking {
+                vm.cpu.track_dirty(RAM_BASE, size, CHUNK);
+            }
+            let res = vm.run();
+            assert_eq!(res.as_deref(), Ok("journey done"));
+            let dirty = if enable_tracking {
+                vm.cpu.take_dirty()
+            } else {
+                Vec::new()
+            };
+            (
+                vm.stats.exits,
+                vm.cpu.protect_calls,
+                vm.cpu.write_faults,
+                dirty,
+            )
+        };
+
+        let (exits_plain, protects_plain, faults_plain, _) = run_case(&mut ram_plain, false);
+        let (exits_tracked, protects_tracked, faults_tracked, dirty) =
+            run_case(&mut ram_tracked, true);
+
+        // No memory needles => zero protect calls, zero write faults.
+        assert_eq!(protects_plain, 0);
+        assert_eq!(faults_plain, 0);
+
+        // With dirty tracking => exits count is identical despite write faults (including ISV=0).
+        assert_eq!(exits_tracked, exits_plain);
+        assert_eq!(faults_tracked, 3); // chunk 2, chunk 4, chunk 5
+        assert_eq!(protects_tracked, 1 + 3); // initial RX protect + 3 chunk RWX restores
+
+        // Verify exact parity with reference `count` and Property::Absent::check.
+        let path = std::env::temp_dir().join(format!("glimpse-vm-test-{}.raw", std::process::id()));
+        let f = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(size as u64).unwrap();
+        let needles = vec![
+            "4242424242424242".to_string(),
+            "secret-token".to_string(),
+            "missing".to_string(),
+        ];
+        let idx = memscan::SnapshotIndex::build(&f, size, CHUNK, &needles);
+        let hits = unsafe { idx.count_branch(ram_tracked.as_ptr(), &dirty, &needles) };
+        for n in &needles {
+            let utf16: Vec<u8> = n.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let expected = count(&ram_tracked, n.as_bytes()) + count(&ram_tracked, &utf16);
+            assert_eq!(hits[n], expected);
+        }
+
+        let b = Branch {
+            obs: Default::default(),
+            console: Vec::new(),
+            errors: Vec::new(),
+            exits: exits_tracked,
+            wakes: 0,
+            guest_ms: 0.0,
+            host_ms: 1.0,
+            memory_hits: hits,
+        };
+        let p_fail = case::Property::Absent {
+            text: "4242424242424242".into(),
+            places: vec!["memory".into()],
+            branch: None,
+        };
+        let (ok, msg) = p_fail.check(&[("main", &b)]);
+        assert!(!ok);
+        assert!(
+            msg.contains("1 copies in guest memory"),
+            "unexpected message: {msg}"
+        );
+
+        let p_pass = case::Property::Absent {
+            text: "missing".into(),
+            places: vec!["memory".into()],
+            branch: None,
+        };
+        let (ok, _) = p_pass.check(&[("main", &b)]);
+        assert!(ok);
+
+        let _ = std::fs::remove_file(path);
+    }
 
     fn reference_two_pass(
         ram: &[u8],

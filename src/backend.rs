@@ -39,6 +39,11 @@ pub trait Backend: Sized {
     fn new() -> Self;
     fn map_ram(&mut self, host: *mut u8, guest: u64, size: usize);
     fn unmap_ram(&mut self, guest: u64, size: usize);
+    /// Write-protect guest RAM `[guest, guest + size)` in `chunk_size`-byte chunks
+    /// and record each chunk dirtied by a guest write.
+    fn track_dirty(&mut self, guest: u64, size: usize, chunk_size: usize);
+    /// Stop dirty-page tracking and return the dirty-chunk bitmap (1 bit per chunk).
+    fn take_dirty(&mut self) -> Vec<u64>;
     fn reg(&self, r: u32) -> u64;
     fn set_reg(&mut self, r: u32, v: u64);
     fn sys_reg(&self, id: u16) -> Option<u64>;

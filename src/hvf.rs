@@ -13,6 +13,13 @@ struct Pending {
     mask: u64,
 }
 
+struct DirtyTracker {
+    guest: u64,
+    size: usize,
+    chunk_size: usize,
+    bitmap: Vec<u64>,
+}
+
 #[allow(non_camel_case_types)]
 mod ffi {
     use std::ffi::c_void;
@@ -36,6 +43,7 @@ mod ffi {
     pub const EXIT_CANCELED: u32 = 0;
     pub const EXIT_EXCEPTION: u32 = 1;
     pub const EXIT_VTIMER_ACTIVATED: u32 = 2;
+    pub const MEMORY_RX: u64 = 0b101;
     pub const MEMORY_RWX: u64 = 0b111;
     pub const INTERRUPT_IRQ: u32 = 0;
 
@@ -44,6 +52,7 @@ mod ffi {
         pub fn hv_vm_create(config: *mut c_void) -> hv_return_t;
         pub fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> hv_return_t;
         pub fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
+        pub fn hv_vm_protect(ipa: u64, size: usize, flags: u64) -> hv_return_t;
         pub fn hv_vcpu_create(
             vcpu: *mut hv_vcpu_t,
             exit: *mut *mut hv_vcpu_exit_t,
@@ -83,6 +92,7 @@ pub struct Hvf {
     offset: u64,
     freq: u64,
     pending: Option<Pending>,
+    dirty: Option<DirtyTracker>,
 }
 
 impl Backend for Hvf {
@@ -110,6 +120,7 @@ impl Backend for Hvf {
             offset: 0,
             freq,
             pending: None,
+            dirty: None,
         };
         hvf.set_guest_counter(0);
         hvf
@@ -122,7 +133,29 @@ impl Backend for Hvf {
     }
 
     fn unmap_ram(&mut self, guest: u64, size: usize) {
+        self.dirty = None;
         ok("hv_vm_unmap", unsafe { ffi::hv_vm_unmap(guest, size) });
+    }
+
+    fn track_dirty(&mut self, guest: u64, size: usize, chunk_size: usize) {
+        assert!(
+            chunk_size > 0 && size.is_multiple_of(chunk_size),
+            "invalid dirty tracking geometry"
+        );
+        let chunks = size / chunk_size;
+        ok("hv_vm_protect", unsafe {
+            ffi::hv_vm_protect(guest, size, ffi::MEMORY_RX)
+        });
+        self.dirty = Some(DirtyTracker {
+            guest,
+            size,
+            chunk_size,
+            bitmap: vec![0u64; chunks.div_ceil(64)],
+        });
+    }
+
+    fn take_dirty(&mut self) -> Vec<u64> {
+        self.dirty.take().map(|d| d.bitmap).unwrap_or_default()
     }
 
     fn reg(&self, r: u32) -> u64 {
@@ -210,15 +243,26 @@ impl Backend for Hvf {
 
     fn run(&mut self) -> Exit {
         self.pending = None;
-        ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
-        let exit = unsafe { &*self.exit };
-        match exit.reason {
-            ffi::EXIT_CANCELED => Exit::Canceled,
-            ffi::EXIT_VTIMER_ACTIVATED => Exit::TimerFired,
-            ffi::EXIT_EXCEPTION => {
-                self.decode(exit.exception.syndrome, exit.exception.physical_address)
+        loop {
+            ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
+            let (reason, syndrome, physical_address) = unsafe {
+                let exit = &*self.exit;
+                (
+                    exit.reason,
+                    exit.exception.syndrome,
+                    exit.exception.physical_address,
+                )
+            };
+            match reason {
+                ffi::EXIT_CANCELED => return Exit::Canceled,
+                ffi::EXIT_VTIMER_ACTIVATED => return Exit::TimerFired,
+                ffi::EXIT_EXCEPTION => {
+                    if let Some(decoded) = self.decode(syndrome, physical_address) {
+                        return decoded;
+                    }
+                }
+                r => return Exit::Error(format!("unexpected exit reason {r}")),
             }
-            r => Exit::Error(format!("unexpected exit reason {r}")),
         }
     }
 
@@ -242,17 +286,17 @@ impl Hvf {
         if rt == 31 { 0 } else { self.reg(REG_X0 + rt) }
     }
 
-    fn decode(&mut self, syndrome: u64, addr: u64) -> Exit {
+    fn decode(&mut self, syndrome: u64, addr: u64) -> Option<Exit> {
         match (syndrome >> 26) & 0x3f {
             EC_WFX => {
                 self.step();
-                if syndrome & 1 == 0 {
+                Some(if syndrome & 1 == 0 {
                     Exit::Idle
                 } else {
                     Exit::Canceled
-                }
+                })
             }
-            EC_HVC64 => Exit::Hypercall,
+            EC_HVC64 => Some(Exit::Hypercall),
             EC_SYSREG => {
                 let read = syndrome & 1 == 1;
                 let rt = ((syndrome >> 5) & 0x1f) as u32;
@@ -269,11 +313,25 @@ impl Hvf {
                     read,
                     mask: u64::MAX,
                 });
-                Exit::SysReg { reg, write }
+                Some(Exit::SysReg { reg, write })
             }
             EC_DABT_LOWER => {
+                if let Some(dirty) = &mut self.dirty
+                    && (dirty.guest..dirty.guest + dirty.size as u64).contains(&addr)
+                    && syndrome & (1 << 6) != 0
+                {
+                    let chunk = ((addr - dirty.guest) as usize) / dirty.chunk_size;
+                    dirty.bitmap[chunk / 64] |= 1u64 << (chunk % 64);
+                    let ipa = dirty.guest + (chunk * dirty.chunk_size) as u64;
+                    ok("hv_vm_protect", unsafe {
+                        ffi::hv_vm_protect(ipa, dirty.chunk_size, ffi::MEMORY_RWX)
+                    });
+                    return None;
+                }
                 if syndrome & (1 << 24) == 0 {
-                    return Exit::Error(format!("MMIO at 0x{addr:x} without a valid syndrome"));
+                    return Some(Exit::Error(format!(
+                        "MMIO at 0x{addr:x} without a valid syndrome"
+                    )));
                 }
                 let rt = ((syndrome >> 16) & 0x1f) as u32;
                 let read = syndrome & (1 << 6) == 0;
@@ -285,12 +343,12 @@ impl Hvf {
                 };
                 let write = (!read).then(|| self.source(rt) & mask);
                 self.pending = Some(Pending { rt, read, mask });
-                Exit::Mmio { addr, size, write }
+                Some(Exit::Mmio { addr, size, write })
             }
-            ec => Exit::Error(format!(
+            ec => Some(Exit::Error(format!(
                 "unhandled exception ec=0x{ec:x} syndrome=0x{syndrome:x} pc=0x{:x}",
                 self.reg(REG_PC)
-            )),
+            ))),
         }
     }
 }
