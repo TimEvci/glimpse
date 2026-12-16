@@ -68,8 +68,17 @@ impl Gic {
 
     pub fn load(v: &[u64]) -> Gic {
         let mut g = Gic::new();
-        [g.dist_ctlr, g.enabled, g.pending, g.active, g.group, g.pmr, g.bpr1, g.igrpen1, g.icc_ctlr] =
-            v[..9].try_into().unwrap();
+        [
+            g.dist_ctlr,
+            g.enabled,
+            g.pending,
+            g.active,
+            g.group,
+            g.pmr,
+            g.bpr1,
+            g.igrpen1,
+            g.icc_ctlr,
+        ] = v[..9].try_into().unwrap();
         for i in 0..4 {
             g.cfg[i] = v[9 + i] as u32;
         }
@@ -78,7 +87,9 @@ impl Gic {
         }
         let n = v[13 + NR_IRQS] as usize;
         let base = 14 + NR_IRQS;
-        g.running = (0..n).map(|k| (v[base + 2 * k] as usize, v[base + 2 * k + 1] as u8)).collect();
+        g.running = (0..n)
+            .map(|k| (v[base + 2 * k] as usize, v[base + 2 * k + 1] as u8))
+            .collect();
         g
     }
 
@@ -242,7 +253,15 @@ impl Gic {
         }
     }
 
-    pub fn sysreg(&mut self, op0: u64, op1: u64, crn: u64, crm: u64, op2: u64, write: Option<u64>) -> Option<(u64, Eoi)> {
+    pub fn sysreg(
+        &mut self,
+        op0: u64,
+        op1: u64,
+        crn: u64,
+        crm: u64,
+        op2: u64,
+        write: Option<u64>,
+    ) -> Option<(u64, Eoi)> {
         if (op0, op1, crn) == (3, 0, 4) && (crm, op2) == (6, 0) {
             return Some(match write {
                 Some(v) => {
@@ -306,7 +325,8 @@ impl Gic {
             ((11, 5), Some(v)) => {
                 let intid = ((v >> 24) & 0xf) as usize;
                 let broadcast = v & (1 << 40) != 0;
-                let aff_ok = (v >> 16) & 0xff == 0 && (v >> 32) & 0xff == 0 && (v >> 48) & 0xff == 0;
+                let aff_ok =
+                    (v >> 16) & 0xff == 0 && (v >> 32) & 0xff == 0 && (v >> 48) & 0xff == 0;
                 if !broadcast && aff_ok && v & 1 == 1 {
                     self.raise(intid);
                 }
