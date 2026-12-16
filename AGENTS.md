@@ -4,6 +4,11 @@ Prototype of a deterministic VMM for fast agent verification of web apps.
 
 Check command: `sh check.sh`. It exits non-zero when a clock-jump or snapshot claim fails.
 
+PR CI (`.github/workflows/ci.yml`): runs on every pull request and default-branch push. Matching local commands:
+- Hypervisor.framework boundary check: `if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then exit 1; fi`
+- Root crate (macOS): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --bin linux`
+- Linux crates (`probes/kvm` and `guest-init`, with `rustup target add aarch64-unknown-linux-musl` for `guest-init`): `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo build --release` in each directory.
+
 Prerequisites & toolchain: workflow scripts source `tools/common.sh`, which resolves `cargo` in order from `$CARGO`, `../.toolchain/cargo/bin/cargo`, and `cargo` on `PATH`, and verifies `python3`, `codesign` (macOS), and the `aarch64-unknown-linux-musl` Rust target (required by `guest-init/.cargo/config.toml`; install with `rustup target add aarch64-unknown-linux-musl`).
 
 Kernel: Debian 6.12.117+deb13-arm64 netboot `linux` Image, sha256 `0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65`, from `https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux`. `boot.sh`, `check.sh`, and `browser.sh` read it from `../downloads/debian-kernel/linux` or `$KERNEL` and fail before building if it is missing.
