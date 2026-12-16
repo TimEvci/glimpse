@@ -480,18 +480,24 @@ impl Case {
                 let mut need_final_shot = false;
                 for p in &self.properties {
                     match p {
-                        Property::Text { target, branch, .. } if branch.as_ref().is_none_or(|b| *b == name) => {
+                        Property::Text { target, branch, .. }
+                            if branch.as_ref().is_none_or(|b| *b == name) =>
+                        {
                             if !textof.contains(&target.as_str()) {
                                 textof.push(target.as_str());
                             }
                         }
-                        Property::Same { branches, on } if branches.iter().any(|b| *b == name) => {
+                        Property::Same { branches, on } if branches.contains(&name) => {
                             need_text |= on.iter().any(|o| o == "text");
                             need_dom |= on.iter().any(|o| o == "dom");
                             need_final_shot |= on.iter().any(|o| o == "frame:final");
                         }
-                        Property::Frame { name: frame_name, branch, .. }
-                            if frame_name == "final" && branch.as_ref().is_none_or(|b| *b == name) =>
+                        Property::Frame {
+                            name: frame_name,
+                            branch,
+                            ..
+                        } if frame_name == "final"
+                            && branch.as_ref().is_none_or(|b| *b == name) =>
                         {
                             need_final_shot = true;
                         }
@@ -732,7 +738,10 @@ mod tests {
             let branches = case.branch_lines();
             assert_eq!(branches.len(), 1);
             assert_eq!(branches[0].0, "main");
-            assert_eq!(branches[0].1, vec!["call start clean", "advance 8000", "shot final"]);
+            assert_eq!(
+                branches[0].1,
+                vec!["call start clean", "advance 8000", "shot final"]
+            );
         }
     }
 
@@ -815,7 +824,10 @@ mod tests {
         let branches = case.branch_lines();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].0, "main");
-        assert_eq!(branches[0].1, vec!["navigate file:///pay.html", "advance 500"]);
+        assert_eq!(
+            branches[0].1,
+            vec!["navigate file:///pay.html", "advance 500"]
+        );
     }
 
     #[test]
@@ -846,12 +858,22 @@ mod tests {
         assert_eq!(branches[0].0, "a");
         assert_eq!(
             branches[0].1,
-            vec!["navigate file:///app.html", "advance 100", "observe textof status.a", "observe text"]
+            vec![
+                "navigate file:///app.html",
+                "advance 100",
+                "observe textof status.a",
+                "observe text"
+            ]
         );
         assert_eq!(branches[1].0, "b");
         assert_eq!(
             branches[1].1,
-            vec!["navigate file:///app.html", "advance 200", "observe text", "shot final"]
+            vec![
+                "navigate file:///app.html",
+                "advance 200",
+                "observe text",
+                "shot final"
+            ]
         );
         assert_eq!(branches[2].0, "c");
         assert_eq!(
@@ -882,7 +904,12 @@ mod tests {
         assert_eq!(branches.len(), 1);
         assert_eq!(
             branches[0].1,
-            vec!["advance 10", "observe textof second", "observe textof first", "observe textof third"]
+            vec![
+                "advance 10",
+                "observe textof second",
+                "observe textof first",
+                "observe textof third"
+            ]
         );
     }
 
@@ -912,7 +939,8 @@ mod tests {
                 ]
             }"#,
         );
-        let by_name: std::collections::BTreeMap<String, Vec<String>> = case.branch_lines().into_iter().collect();
+        let by_name: std::collections::BTreeMap<String, Vec<String>> =
+            case.branch_lines().into_iter().collect();
 
         assert!(!by_name["only_dom"].contains(&"observe text".to_string()));
         assert!(by_name["only_dom"].contains(&"observe dom".to_string()));
