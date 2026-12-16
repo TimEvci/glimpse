@@ -1,9 +1,12 @@
 set -eu
 cd "$(dirname "$0")"
-TC="$(cd .. && pwd)/.toolchain"
-export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
+. ./tools/common.sh
+preflight_build
 KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
-(cd guest-init && "$CARGO_HOME/bin/cargo" build --release --quiet)
+if [ "${1:-}" != case ] && [ "${1:-}" != worlds ]; then
+  require_kernel "$KERNEL"
+fi
+(cd guest-init && "$CARGO" build --release --quiet)
 mkdir -p target
 ROOTFS="${ROOTFS:-}"
 if [ -n "$ROOTFS" ]; then
@@ -11,8 +14,8 @@ if [ -n "$ROOTFS" ]; then
 else
   python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
 fi
-"$CARGO_HOME/bin/cargo" build --release --quiet --bin linux
-codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+"$CARGO" build --release --quiet --bin linux
+run_quiet codesign -f -s - --entitlements entitlements.plist target/release/linux
 if [ "${1:-}" = case ]; then
   shift
   target/release/linux case "$@"
