@@ -1,0 +1,69 @@
+name: kvm-probe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  arm64-native:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for /dev/kvm
+        run: |
+          uname -a
+          ls -l /dev/kvm || echo "no /dev/kvm on this runner"
+          grep -m1 -i "^Features" /proc/cpuinfo || true
+      - name: Probe KVM
+        run: |
+          [ -e /dev/kvm ] || { echo "probe: kvm: no /dev/kvm on this runner"; exit 0; }
+          sudo chmod 666 /dev/kvm
+          cd probes/kvm && cargo build --release
+          timeout 120 ./target/release/kvm-probe
+
+  arm64-nested-in-qemu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update -q && sudo apt-get install -y -q qemu-system-arm cpio
+      - name: Build probe for arm64
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          cd probes/kvm && cargo build --release --target aarch64-unknown-linux-musl
+      - name: Boot Debian arm64 at EL2 under QEMU and run the probe as init
+        run: |
+          curl -fsSL -o linux https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux
+          sha256sum linux
+          mkdir initrd && cp probes/kvm/target/aarch64-unknown-linux-musl/release/kvm-probe initrd/init
+          (cd initrd && echo init | cpio -o -H newc) > initrd.cpio
+          timeout 1500 qemu-system-aarch64 -M virt,virtualization=on,gic-version=3 -cpu max -smp 1 -m 1024 \
+            -nographic -no-reboot -kernel linux -initrd initrd.cpio \
+            -append "console=ttyAMA0 rdinit=/init loglevel=4" | tee qemu.log
+          grep -i "kvm" qemu.log | grep -v "^probe" | head -20 || true
+
+  x86-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe KVM
+        run: |
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm
+          cd probes/kvm && cargo build --release
+          timeout 120 ./target/release/kvm-probe
+
+  macos-hypervisor:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for Hypervisor.framework support
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          sysctl kern.hv_support || true
+          sw_vers
+      - name: Run the clock-jump toy test
+        run: |
+          cargo build --release --bin glimpse-proto
+          codesign -f -s - --entitlements entitlements.plist target/release/glimpse-proto
+          ./target/release/glimpse-proto || echo "probe: macos: toy test failed with exit $?"

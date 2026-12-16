@@ -1,6 +1,6 @@
-# glimpse-proto
+# glimpse
 
-Prototype on a local branch. Never push.
+Prototype of a deterministic VMM for fast agent verification of web apps.
 
 Check command: `sh check.sh`. It exits non-zero when a clock-jump or snapshot claim fails.
 
@@ -11,3 +11,9 @@ Browser test: `sh browser.sh`. It builds an Alpine v3.25 root filesystem with `c
 Cases: `cases/*.json` are test cases as data: world, seed, typed actions, typed properties. `target/release/linux case run <file>` validates (exit 2), runs (exit 0 pass, 1 fail) and caches by case and world hash. `sh cases.sh` proves the valid, failing and passing paths and the mutants.
 
 Back ends: each hypervisor implements `backend::Backend` in its own file, such as `src/hvf.rs`; the VMM in `src/bin/linux.rs` talks only to the trait.
+
+KVM probe: `probes/kvm` answers whether a Linux KVM back end can keep the clock jump and our userspace GIC. CI runs it on GitHub runners (`.github/workflows/kvm-probe.yml`); results are in the job logs as `probe:` lines.
+
+## Critical paths
+
+Deploys: nothing. This repo has no production.
