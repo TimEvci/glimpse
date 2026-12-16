@@ -1,22 +1,27 @@
 set -eu
-set -o pipefail
 cd "$(dirname "$0")"
-[ -d ../downloads/alpine/rootfs/usr/lib/chromium ] || sh rootfs.sh
-export ROOTFS=../downloads/alpine/rootfs
+. ./tools/common.sh
+preflight_build
+KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
+require_kernel "$KERNEL"
+ALPINE_DIR="${ALPINE_DIR:-../downloads/alpine}"
+ROOTFS="${ROOTFS:-$ALPINE_DIR/rootfs}"
+export ALPINE_DIR ROOTFS
+[ -d "$ROOTFS/usr/lib/chromium" ] || sh rootfs.sh
 echo "== cold boot, real clock"
-sh boot.sh real browser 2>/dev/null | grep -E "glimpse-init: browser|^boot|^  |FAIL"
+run_filtered -E "glimpse-init: browser|^boot|^  |FAIL" -- sh boot.sh real browser
 echo "== cold boot, clock jump, snapshot at ready"
-sh boot.sh jump --snapshot target/snap-browser browser 2>/dev/null | grep -E "glimpse-init: browser|^boot|^  |snapshot|FAIL"
+run_filtered -E "glimpse-init: browser|^boot|^  |snapshot|FAIL" -- sh boot.sh jump --snapshot target/snap-browser browser
 echo "== worlds from snapshot"
 export GLIMPSE_READY_LIMIT_MS=20
-target/release/linux worlds target/snap-browser jump 5 browser 2>/dev/null | grep -E "^worlds|^  |FAIL"
-target/release/linux worlds target/snap-browser real 2 browser 2>/dev/null | grep -E "^worlds|^  |FAIL"
+run_filtered -E "^worlds|^  |FAIL" -- target/release/linux worlds target/snap-browser jump 5 browser
+run_filtered -E "^worlds|^  |FAIL" -- target/release/linux worlds target/snap-browser real 2 browser
 echo "== warm snapshot: browser started and page loaded"
-sh boot.sh jump --snapshot target/snap-warm --after 1 launch run 2>/dev/null | grep -E "glimpse-init: browser|^boot|^  |snapshot|FAIL"
+run_filtered -E "glimpse-init: browser|^boot|^  |snapshot|FAIL" -- sh boot.sh jump --snapshot target/snap-warm --after 1 launch run
 echo "== 100 warm worlds: verdict and screenshot consistency"
-GLIMPSE_READY_LIMIT_MS=50 target/release/linux worlds target/snap-warm jump 100 run 2>/dev/null | grep -vE "^  "
-target/release/linux worlds target/snap-warm real 2 run 2>/dev/null | grep -E "^worlds|^  |FAIL"
+run_filtered -vE "^  " -- env GLIMPSE_READY_LIMIT_MS=50 target/release/linux worlds target/snap-warm jump 100 run
+run_filtered -E "^worlds|^  |FAIL" -- target/release/linux worlds target/snap-warm real 2 run
 echo "== mutation run"
-sh mutate.sh 2>&1 | grep -E "^==|SURVIVED|mutation score|^clean"
+run_filtered -E "^==|SURVIVED|mutation score|^clean" -- sh mutate.sh
 echo "== cases"
 sh cases.sh
