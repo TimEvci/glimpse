@@ -16,12 +16,34 @@ pub enum Action {
 }
 
 pub enum Property {
-    Same { branches: Vec<String>, on: Vec<String> },
-    Absent { text: String, places: Vec<String>, branch: Option<String> },
-    Budget { metric: String, max: f64, branch: Option<String> },
-    Text { target: String, is: String, branch: Option<String> },
-    Logged { text: String, branch: Option<String> },
-    Frame { name: String, is: String, branch: Option<String> },
+    Same {
+        branches: Vec<String>,
+        on: Vec<String>,
+    },
+    Absent {
+        text: String,
+        places: Vec<String>,
+        branch: Option<String>,
+    },
+    Budget {
+        metric: String,
+        max: f64,
+        branch: Option<String>,
+    },
+    Text {
+        target: String,
+        is: String,
+        branch: Option<String>,
+    },
+    Logged {
+        text: String,
+        branch: Option<String>,
+    },
+    Frame {
+        name: String,
+        is: String,
+        branch: Option<String>,
+    },
 }
 
 pub struct Case {
@@ -61,7 +83,11 @@ fn distance(a: &str, b: &str) -> usize {
     for (i, ca) in a.chars().enumerate() {
         let mut cur = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
-            cur.push((prev[j] + (ca != *cb) as usize).min(prev[j + 1] + 1).min(cur[j] + 1));
+            cur.push(
+                (prev[j] + (ca != *cb) as usize)
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
         }
         prev = cur;
     }
@@ -77,12 +103,24 @@ fn unknown(at: &str, what: &str, got: &str, known: &[&str]) -> String {
         _ => None,
     };
     if let Some(a) = alias {
-        return format!("{at}: unknown {what} \"{got}\"; did you mean \"{a}\"? (known: {})", known.join(", "));
+        return format!(
+            "{at}: unknown {what} \"{got}\"; did you mean \"{a}\"? (known: {})",
+            known.join(", ")
+        );
     }
-    let near = known.iter().min_by_key(|k| distance(got, k)).filter(|k| distance(got, k) <= 3);
+    let near = known
+        .iter()
+        .min_by_key(|k| distance(got, k))
+        .filter(|k| distance(got, k) <= 3);
     match near {
-        Some(n) => format!("{at}: unknown {what} \"{got}\"; did you mean \"{n}\"? (known: {})", known.join(", ")),
-        None => format!("{at}: unknown {what} \"{got}\" (known: {})", known.join(", ")),
+        Some(n) => format!(
+            "{at}: unknown {what} \"{got}\"; did you mean \"{n}\"? (known: {})",
+            known.join(", ")
+        ),
+        None => format!(
+            "{at}: unknown {what} \"{got}\" (known: {})",
+            known.join(", ")
+        ),
     }
 }
 
@@ -123,7 +161,10 @@ fn need_num(at: &str, v: &Json, key: &str, errors: &mut Vec<String>) -> Option<f
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
 }
 
 fn target(at: &str, v: Option<&Json>, errors: &mut Vec<String>) -> Option<Target> {
@@ -135,12 +176,17 @@ fn target(at: &str, v: Option<&Json>, errors: &mut Vec<String>) -> Option<Target
     check_keys(&at, t, &["verify", "role", "name"], errors);
     if let Some(id) = t.get("verify").and_then(Json::str) {
         if !valid_id(id) {
-            errors.push(format!("{at}.verify: \"{id}\" may only use letters, digits, '.', '-' and '_'"));
+            errors.push(format!(
+                "{at}.verify: \"{id}\" may only use letters, digits, '.', '-' and '_'"
+            ));
             return None;
         }
         return Some(Target::Verify(id.to_string()));
     }
-    match (t.get("role").and_then(Json::str), t.get("name").and_then(Json::str)) {
+    match (
+        t.get("role").and_then(Json::str),
+        t.get("name").and_then(Json::str),
+    ) {
         (Some(role), Some(name)) => Some(Target::Role(role.to_string(), name.to_string())),
         _ => {
             errors.push(format!("{at}: needs {{\"verify\": id}} or {{\"role\": r, \"name\": n}}; CSS selectors are not allowed"));
@@ -157,9 +203,16 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
     let mut out = Vec::new();
     for (i, a) in list.iter().enumerate() {
         let at = format!("{at}[{i}]");
-        let Some(verb) = need_str(&at, a, "do", errors) else { continue };
+        let Some(verb) = need_str(&at, a, "do", errors) else {
+            continue;
+        };
         let Some((_, keys)) = ACTIONS.iter().find(|(n, _)| *n == verb) else {
-            errors.push(unknown(&format!("{at}.do"), "action", verb, &ACTIONS.iter().map(|x| x.0).collect::<Vec<_>>()));
+            errors.push(unknown(
+                &format!("{at}.do"),
+                "action",
+                verb,
+                &ACTIONS.iter().map(|x| x.0).collect::<Vec<_>>(),
+            ));
             continue;
         };
         check_keys(&at, a, keys, errors);
@@ -188,7 +241,13 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
     out
 }
 
-fn str_list(at: &str, v: Option<&Json>, known: &[&str], what: &str, errors: &mut Vec<String>) -> Vec<String> {
+fn str_list(
+    at: &str,
+    v: Option<&Json>,
+    known: &[&str],
+    what: &str,
+    errors: &mut Vec<String>,
+) -> Vec<String> {
     let Some(list) = v.and_then(Json::arr) else {
         errors.push(format!("{at}: must be a list of {what}s"));
         return Vec::new();
@@ -208,7 +267,11 @@ impl Case {
     pub fn from_json(v: &Json) -> Result<Case, Vec<String>> {
         let mut errors = Vec::new();
         check_keys("case", v, CASE_KEYS, &mut errors);
-        let name = v.get("case").and_then(Json::str).unwrap_or("unnamed").to_string();
+        let name = v
+            .get("case")
+            .and_then(Json::str)
+            .unwrap_or("unnamed")
+            .to_string();
         let world = v.get("world");
         let snapshot = world.and_then(|w| w.get("snapshot")).and_then(Json::str);
         if snapshot.is_none() {
@@ -217,9 +280,15 @@ impl Case {
         if let Some(w) = world {
             check_keys("world", w, &["snapshot", "hash"], &mut errors);
         }
-        let world_hash = world.and_then(|w| w.get("hash")).and_then(Json::str).map(str::to_string);
+        let world_hash = world
+            .and_then(|w| w.get("hash"))
+            .and_then(Json::str)
+            .map(str::to_string);
         let seed = v.get("seed").and_then(Json::num).unwrap_or(0.0) as u64;
-        let acts = v.get("actions").map(|a| actions("actions", a, &mut errors)).unwrap_or_default();
+        let acts = v
+            .get("actions")
+            .map(|a| actions("actions", a, &mut errors))
+            .unwrap_or_default();
         let mut forks = Vec::new();
         if let Some(f) = v.get("forks") {
             match f {
@@ -231,16 +300,30 @@ impl Case {
                 _ => errors.push("forks: must be an object of named action lists".into()),
             }
         }
-        let branch_names: Vec<String> =
-            if forks.is_empty() { vec!["main".to_string()] } else { forks.iter().map(|f| f.0.clone()).collect() };
+        let branch_names: Vec<String> = if forks.is_empty() {
+            vec!["main".to_string()]
+        } else {
+            forks.iter().map(|f| f.0.clone()).collect()
+        };
         let names: Vec<&str> = branch_names.iter().map(String::as_str).collect();
         let mut properties = Vec::new();
-        for (i, p) in v.get("properties").and_then(Json::arr).unwrap_or_default().iter().enumerate() {
+        for (i, p) in v
+            .get("properties")
+            .and_then(Json::arr)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
             let at = format!("properties[{i}]");
             let kind = PROPERTIES.iter().find(|(k, _)| p.get(k).is_some());
             let Some((kind, keys)) = kind else {
                 let got = p.keys().first().copied().unwrap_or("");
-                errors.push(unknown(&at, "property", got, &PROPERTIES.iter().map(|x| x.0).collect::<Vec<_>>()));
+                errors.push(unknown(
+                    &at,
+                    "property",
+                    got,
+                    &PROPERTIES.iter().map(|x| x.0).collect::<Vec<_>>(),
+                ));
                 continue;
             };
             check_keys(&at, p, keys, &mut errors);
@@ -252,25 +335,55 @@ impl Case {
             }
             let prop = match *kind {
                 "same" => {
-                    let branches = str_list(&format!("{at}.same"), p.get("same"), &names, "branch", &mut errors);
+                    let branches = str_list(
+                        &format!("{at}.same"),
+                        p.get("same"),
+                        &names,
+                        "branch",
+                        &mut errors,
+                    );
                     if branches.len() < 2 {
                         errors.push(format!("{at}.same: needs at least two branches"));
                     }
-                    let on = str_list(&format!("{at}.on"), p.get("on"), OBSERVABLES, "observable", &mut errors);
+                    let on = str_list(
+                        &format!("{at}.on"),
+                        p.get("on"),
+                        OBSERVABLES,
+                        "observable",
+                        &mut errors,
+                    );
                     Some(Property::Same { branches, on })
                 }
                 "absent" => {
-                    let text = need_str(&at, p, "absent", &mut errors).unwrap_or("").to_string();
-                    let places = str_list(&format!("{at}.in"), p.get("in"), PLACES, "place", &mut errors);
-                    Some(Property::Absent { text, places, branch })
+                    let text = need_str(&at, p, "absent", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
+                    let places = str_list(
+                        &format!("{at}.in"),
+                        p.get("in"),
+                        PLACES,
+                        "place",
+                        &mut errors,
+                    );
+                    Some(Property::Absent {
+                        text,
+                        places,
+                        branch,
+                    })
                 }
                 "budget" => {
-                    let metric = need_str(&at, p, "budget", &mut errors).unwrap_or("").to_string();
+                    let metric = need_str(&at, p, "budget", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
                     if !METRICS.contains(&metric.as_str()) {
                         errors.push(unknown(&format!("{at}.budget"), "metric", &metric, METRICS));
                     }
                     let max = need_num(&at, p, "max", &mut errors).unwrap_or(0.0);
-                    Some(Property::Budget { metric, max, branch })
+                    Some(Property::Budget {
+                        metric,
+                        max,
+                        branch,
+                    })
                 }
                 "text" => {
                     let t = target(&at, p.get("text"), &mut errors);
@@ -281,18 +394,32 @@ impl Case {
                             String::new()
                         }
                     };
-                    let is = need_str(&at, p, "is", &mut errors).unwrap_or("").to_string();
-                    Some(Property::Text { target: id, is, branch })
+                    let is = need_str(&at, p, "is", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
+                    Some(Property::Text {
+                        target: id,
+                        is,
+                        branch,
+                    })
                 }
                 "logged" => {
-                    let text = need_str(&at, p, "logged", &mut errors).unwrap_or("").to_string();
+                    let text = need_str(&at, p, "logged", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
                     Some(Property::Logged { text, branch })
                 }
                 "frame" => {
-                    let name = need_str(&at, p, "frame", &mut errors).unwrap_or("").to_string();
-                    let is = need_str(&at, p, "is", &mut errors).unwrap_or("").to_string();
+                    let name = need_str(&at, p, "frame", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
+                    let is = need_str(&at, p, "is", &mut errors)
+                        .unwrap_or("")
+                        .to_string();
                     if is != "?" && (is.len() != 16 || !is.chars().all(|c| c.is_ascii_hexdigit())) {
-                        errors.push(format!("{at}.is: must be a 16-digit frame hash, or \"?\" to record one"));
+                        errors.push(format!(
+                            "{at}.is: must be a 16-digit frame hash, or \"?\" to record one"
+                        ));
                     }
                     Some(Property::Frame { name, is, branch })
                 }
@@ -324,7 +451,9 @@ impl Case {
             Action::Advance(ms) => format!("advance {ms}"),
             Action::Activate(target, times) => format!("activate {times} {}", t(target)),
             Action::Type(Target::Verify(id), text) => format!("type verify {id} {text}"),
-            Action::Type(Target::Role(role, name), text) => format!("type role {role} {name}\t{text}"),
+            Action::Type(Target::Role(role, name), text) => {
+                format!("type role {role} {name}\t{text}")
+            }
             Action::Shot(n) => format!("shot {n}"),
             Action::Call(f, arg) => format!("call {f} {arg}"),
         }
@@ -335,7 +464,10 @@ impl Case {
         let forks: Vec<(String, Vec<String>)> = if self.forks.is_empty() {
             vec![("main".to_string(), Vec::new())]
         } else {
-            self.forks.iter().map(|(n, a)| (n.clone(), a.iter().map(Case::line).collect())).collect()
+            self.forks
+                .iter()
+                .map(|(n, a)| (n.clone(), a.iter().map(Case::line).collect()))
+                .collect()
         };
         forks
             .into_iter()
@@ -387,8 +519,12 @@ impl Case {
         self.properties
             .iter()
             .filter_map(|p| match p {
-                Property::Absent { text, places, branch: b }
-                    if places.iter().any(|p| p == "memory") && b.as_ref().is_none_or(|b| b == branch) =>
+                Property::Absent {
+                    text,
+                    places,
+                    branch: b,
+                } if places.iter().any(|p| p == "memory")
+                    && b.as_ref().is_none_or(|b| b == branch) =>
                 {
                     Some(text.clone())
                 }
@@ -398,53 +534,94 @@ impl Case {
     }
 }
 
-fn scope<'a>(branches: &'a [(&'a str, &'a Branch)], only: &Option<String>) -> Vec<&'a (&'a str, &'a Branch)> {
-    branches.iter().filter(|(n, _)| only.as_ref().is_none_or(|b| b == n)).collect()
+fn scope<'a>(
+    branches: &'a [(&'a str, &'a Branch)],
+    only: &Option<String>,
+) -> Vec<&'a (&'a str, &'a Branch)> {
+    branches
+        .iter()
+        .filter(|(n, _)| only.as_ref().is_none_or(|b| b == n))
+        .collect()
 }
 
 impl Property {
     pub fn check(&self, branches: &[(&str, &Branch)]) -> (bool, String) {
         match self {
-            Property::Same { branches: names, on } => {
+            Property::Same {
+                branches: names,
+                on,
+            } => {
                 let mut diffs = Vec::new();
                 for o in on {
-                    let key = if o == "frame:final" { "frame:final".to_string() } else { o.clone() };
+                    let key = if o == "frame:final" {
+                        "frame:final".to_string()
+                    } else {
+                        o.clone()
+                    };
                     let values: Vec<(&str, String)> = names
                         .iter()
                         .map(|n| {
                             let b = branches.iter().find(|(bn, _)| bn == n).map(|x| x.1);
-                            (n.as_str(), b.and_then(|b| b.obs.get(&key).cloned()).unwrap_or_else(|| "<missing>".into()))
+                            (
+                                n.as_str(),
+                                b.and_then(|b| b.obs.get(&key).cloned())
+                                    .unwrap_or_else(|| "<missing>".into()),
+                            )
                         })
                         .collect();
                     if values.iter().any(|v| v.1 != values[0].1) {
                         diffs.push(format!(
                             "{o} differs ({})",
-                            values.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(" ")
+                            values
+                                .iter()
+                                .map(|(n, v)| format!("{n}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
                         ));
                     }
                 }
                 let what = format!("same [{}] on {}", names.join(" "), on.join(","));
-                if diffs.is_empty() { (true, what) } else { (false, format!("{what}: {}", diffs.join("; "))) }
+                if diffs.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: {}", diffs.join("; ")))
+                }
             }
-            Property::Absent { text, places, branch } => {
+            Property::Absent {
+                text,
+                places,
+                branch,
+            } => {
                 let mut found = Vec::new();
                 for (n, b) in scope(branches, branch) {
                     if places.iter().any(|p| p == "console") {
-                        let hits = b.console.iter().filter(|l| l.contains(text.as_str())).count();
+                        let hits = b
+                            .console
+                            .iter()
+                            .filter(|l| l.contains(text.as_str()))
+                            .count();
                         if hits > 0 {
                             found.push(format!("{n}: {hits} console line(s)"));
                         }
                     }
-                    if let Some(&hits) = b.memory_hits.get(text) {
-                        if hits > 0 {
-                            found.push(format!("{n}: {hits} copies in guest memory"));
-                        }
+                    if let Some(&hits) = b.memory_hits.get(text)
+                        && hits > 0
+                    {
+                        found.push(format!("{n}: {hits} copies in guest memory"));
                     }
                 }
                 let what = format!("absent \"{text}\" in {}", places.join(","));
-                if found.is_empty() { (true, what) } else { (false, format!("{what}: found {}", found.join("; "))) }
+                if found.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: found {}", found.join("; ")))
+                }
             }
-            Property::Budget { metric, max, branch } => {
+            Property::Budget {
+                metric,
+                max,
+                branch,
+            } => {
                 let mut over = Vec::new();
                 let mut seen = Vec::new();
                 for (n, b) in scope(branches, branch) {
@@ -460,27 +637,51 @@ impl Property {
                     }
                 }
                 let what = format!("budget {metric} <= {max} ({})", seen.join(" "));
-                if over.is_empty() { (true, what) } else { (false, format!("{what}: over in {}", over.join(" "))) }
+                if over.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: over in {}", over.join(" ")))
+                }
             }
             Property::Logged { text, branch } => {
-                let missing: Vec<&str> =
-                    scope(branches, branch).iter().filter(|(_, b)| !b.console.iter().any(|l| l.contains(text.as_str()))).map(|(n, _)| *n).collect();
+                let missing: Vec<&str> = scope(branches, branch)
+                    .iter()
+                    .filter(|(_, b)| !b.console.iter().any(|l| l.contains(text.as_str())))
+                    .map(|(n, _)| *n)
+                    .collect();
                 let what = format!("logged \"{text}\"");
-                if missing.is_empty() { (true, what) } else { (false, format!("{what}: not in {}", missing.join(", "))) }
+                if missing.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: not in {}", missing.join(", ")))
+                }
             }
             Property::Frame { name, is, branch } => {
                 let key = format!("frame:{name}");
                 let got: Vec<(&str, &str)> = scope(branches, branch)
                     .iter()
-                    .map(|(n, b)| (*n, b.obs.get(&key).map(String::as_str).unwrap_or("<missing>")))
+                    .map(|(n, b)| {
+                        (
+                            *n,
+                            b.obs.get(&key).map(String::as_str).unwrap_or("<missing>"),
+                        )
+                    })
                     .collect();
-                let list = got.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(" ");
+                let list = got
+                    .iter()
+                    .map(|(n, v)| format!("{n}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if is == "?" {
                     return (true, format!("frame {name} recorded: {list}"));
                 }
                 let wrong: Vec<_> = got.iter().filter(|(_, v)| v != is).collect();
                 let what = format!("frame {name} is {is}");
-                if wrong.is_empty() { (true, what) } else { (false, format!("{what}: got {list}")) }
+                if wrong.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: got {list}"))
+                }
             }
             Property::Text { target, is, branch } => {
                 let key = format!("textof:{target}");
@@ -492,7 +693,11 @@ impl Property {
                     }
                 }
                 let what = format!("text of {target} is \"{is}\"");
-                if wrong.is_empty() { (true, what) } else { (false, format!("{what}: got {}", wrong.join("; "))) }
+                if wrong.is_empty() {
+                    (true, what)
+                } else {
+                    (false, format!("{what}: got {}", wrong.join("; ")))
+                }
             }
         }
     }
