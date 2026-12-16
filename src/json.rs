@@ -37,7 +37,10 @@ impl Parser<'_> {
             Err(self.err(&format!("expected '{}'", c as char)))
         }
     }
-    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
@@ -60,7 +63,9 @@ impl Parser<'_> {
                 }
                 loop {
                     p.ws();
-                    let Json::Str(k) = p.string()? else { unreachable!() };
+                    let Json::Str(k) = p.string()? else {
+                        unreachable!()
+                    };
                     p.eat(b':')?;
                     let v = p.value()?;
                     if fields.iter().any(|(f, _)| *f == k) {
@@ -114,11 +119,18 @@ impl Parser<'_> {
             }
             Some(c) if *c == b'-' || c.is_ascii_digit() => {
                 let start = self.i;
-                while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                while self.i < self.s.len()
+                    && matches!(
+                        self.s[self.i],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
+                {
                     self.i += 1;
                 }
                 let t = std::str::from_utf8(&self.s[start..self.i]).unwrap();
-                t.parse().map(Json::Num).map_err(|_| self.err(&format!("bad number {t}")))
+                t.parse()
+                    .map(Json::Num)
+                    .map_err(|_| self.err(&format!("bad number {t}")))
             }
             _ => Err(self.err("expected a value")),
         }
@@ -130,7 +142,9 @@ impl Parser<'_> {
         self.i += 1;
         let mut out = String::new();
         loop {
-            let Some(&c) = self.s.get(self.i) else { return Err(self.err("unterminated string")) };
+            let Some(&c) = self.s.get(self.i) else {
+                return Err(self.err("unterminated string"));
+            };
             self.i += 1;
             match c {
                 b'"' => return Ok(Json::Str(out)),
@@ -146,9 +160,12 @@ impl Parser<'_> {
                         b'r' => out.push('\r'),
                         b'u' => {
                             let end = self.i.checked_add(4).ok_or_else(|| self.err("bad \\u"))?;
-                            let slice = self.s.get(self.i..end).ok_or_else(|| self.err("bad \\u"))?;
-                            let hex = std::str::from_utf8(slice).map_err(|_| self.err("bad \\u"))?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u"))?;
+                            let slice =
+                                self.s.get(self.i..end).ok_or_else(|| self.err("bad \\u"))?;
+                            let hex =
+                                std::str::from_utf8(slice).map_err(|_| self.err("bad \\u"))?;
+                            let cp =
+                                u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u"))?;
                             out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                             self.i = end;
                         }
@@ -161,7 +178,10 @@ impl Parser<'_> {
                     while end < self.s.len() && self.s[end] != b'"' && self.s[end] != b'\\' {
                         end += 1;
                     }
-                    out.push_str(std::str::from_utf8(&self.s[start..end]).map_err(|_| self.err("invalid UTF-8"))?);
+                    out.push_str(
+                        std::str::from_utf8(&self.s[start..end])
+                            .map_err(|_| self.err("invalid UTF-8"))?,
+                    );
                     self.i = end;
                 }
             }
@@ -171,7 +191,11 @@ impl Parser<'_> {
 
 impl Json {
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
+        let mut p = Parser {
+            s: text.as_bytes(),
+            i: 0,
+            depth: 0,
+        };
         let v = p.value()?;
         p.ws();
         if p.i != p.s.len() {
@@ -222,11 +246,20 @@ impl Json {
             Json::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
             Json::Num(n) => format!("{n}"),
             Json::Str(s) => quote(s),
-            Json::Arr(a) => format!("[{}]", a.iter().map(Json::canonical).collect::<Vec<_>>().join(",")),
+            Json::Arr(a) => format!(
+                "[{}]",
+                a.iter().map(Json::canonical).collect::<Vec<_>>().join(",")
+            ),
             Json::Obj(f) => {
                 let mut f: Vec<_> = f.iter().collect();
                 f.sort_by(|a, b| a.0.cmp(&b.0));
-                format!("{{{}}}", f.iter().map(|(k, v)| format!("{}:{}", quote(k), v.canonical())).collect::<Vec<_>>().join(","))
+                format!(
+                    "{{{}}}",
+                    f.iter()
+                        .map(|(k, v)| format!("{}:{}", quote(k), v.canonical()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
             }
         }
     }
@@ -265,7 +298,10 @@ mod tests {
             r#""\uZZZZ""#,
         ] {
             let err = Json::parse(input).expect_err(&format!("expected error for {input:?}"));
-            assert!(err.contains("bad \\u"), "unexpected error for {input:?}: {err}");
+            assert!(
+                err.contains("bad \\u"),
+                "unexpected error for {input:?}: {err}"
+            );
         }
         assert_eq!(Json::parse(r#""\u0041""#), Ok(Json::Str("A".into())));
     }
@@ -277,11 +313,17 @@ mod tests {
 
         let over_limit = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
         let err = Json::parse(&over_limit).expect_err("expected nesting limit error");
-        assert!(err.contains("nesting limit exceeded"), "unexpected error: {err}");
+        assert!(
+            err.contains("nesting limit exceeded"),
+            "unexpected error: {err}"
+        );
 
         let deep = "[".repeat(50_000) + &"]".repeat(50_000);
         let err = Json::parse(&deep).expect_err("expected nesting limit error");
-        assert!(err.contains("nesting limit exceeded"), "unexpected error: {err}");
+        assert!(
+            err.contains("nesting limit exceeded"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -291,11 +333,17 @@ mod tests {
 
         let over_limit = r#"{"a":"#.repeat(MAX_DEPTH) + "{}" + &"}".repeat(MAX_DEPTH);
         let err = Json::parse(&over_limit).expect_err("expected nesting limit error");
-        assert!(err.contains("nesting limit exceeded"), "unexpected error: {err}");
+        assert!(
+            err.contains("nesting limit exceeded"),
+            "unexpected error: {err}"
+        );
 
         let mixed_over = r#"[{"a":"#.repeat(MAX_DEPTH) + "null" + &"}]".repeat(MAX_DEPTH);
         let err = Json::parse(&mixed_over).expect_err("expected nesting limit error");
-        assert!(err.contains("nesting limit exceeded"), "unexpected error: {err}");
+        assert!(
+            err.contains("nesting limit exceeded"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
