@@ -1,4 +1,8 @@
 use std::alloc::{Layout, alloc_zeroed};
+use std::collections::VecDeque;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::ffi::c_void;
 use std::io::Write;
 use std::process::ExitCode;
@@ -6,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../gic.rs"]
 mod gic;
+#[path = "../sysregs.rs"]
+mod sysregs;
 
 #[allow(non_camel_case_types)]
 mod hv {
@@ -65,10 +71,16 @@ mod hv {
         pub fn hv_vcpu_set_vtimer_offset(vcpu: hv_vcpu_t, offset: u64) -> hv_return_t;
         pub fn hv_vcpu_set_vtimer_mask(vcpu: hv_vcpu_t, masked: bool) -> hv_return_t;
 
+        pub fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
+        pub fn hv_vcpu_get_simd_fp_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u128) -> hv_return_t;
+        pub fn hv_vcpu_set_simd_fp_reg();
+        pub fn hv_vcpu_get_vtimer_mask(vcpu: hv_vcpu_t, masked: *mut bool) -> hv_return_t;
         pub fn hv_vcpu_set_pending_interrupt(vcpu: hv_vcpu_t, kind: u32, pending: bool) -> hv_return_t;
     }
 
     unsafe extern "C" {
+        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
         pub fn mach_absolute_time() -> u64;
         pub fn mach_timebase_info(info: *mut mach_timebase_info) -> i32;
     }
@@ -82,6 +94,12 @@ const GIC_DIST: u64 = 0x0800_0000;
 const GIC_REDIST: u64 = 0x080a_0000;
 const UART: u64 = 0x0900_0000;
 const UART_SIZE: u64 = 0x1000;
+const DEV: u64 = 0x0a00_0000;
+const DEV_SIZE: u64 = 0x1000;
+const DONE: u64 = u64::MAX;
+const CHUNK: usize = 0x4000;
+const PROT_RW: i32 = 0x1 | 0x2;
+const MAP_PRIVATE: i32 = 0x02;
 const CPSR_EL1H_MASKED: u64 = 0x3c5;
 
 const EC_WFX: u64 = 0x01;
@@ -298,6 +316,7 @@ enum Clock {
     Jump,
 }
 
+#[derive(Default)]
 struct Stats {
     exits: u64,
     wfi: u64,
@@ -311,6 +330,7 @@ struct Stats {
 struct Vm {
     vcpu: hv::hv_vcpu_t,
     exit: *mut hv::hv_vcpu_exit_t,
+    ram: *mut u8,
     offset: u64,
     freq: u64,
     tb: (u64, u64),
@@ -319,10 +339,58 @@ struct Vm {
     line: Vec<u8>,
     stats: Stats,
     gic: gic::Gic,
-    sleeps: Vec<(f64, f64)>,
+    commands: VecDeque<u64>,
+    current: u64,
+    results: Vec<(u64, u64)>,
+    snapshot_to: Option<PathBuf>,
+    ready_at: Option<Duration>,
+    done: bool,
+    quiet: bool,
+    trace: std::collections::BTreeMap<&'static str, (u64, f64)>,
+}
+
+fn host_freq() -> u64 {
+    let f: u64;
+    unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+    f
 }
 
 impl Vm {
+    fn new(ram: *mut u8, clock: Clock, started: Instant) -> Vm {
+        let mut vcpu = 0;
+        let mut exit = std::ptr::null_mut();
+        let mut tb = hv::mach_timebase_info { numer: 0, denom: 0 };
+        unsafe {
+            ok("hv_vm_map", hv::hv_vm_map(ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX));
+            ok("hv_vcpu_create", hv::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()));
+            ok("mpidr", hv::hv_vcpu_set_sys_reg(vcpu, hv::SYS_REG_MPIDR_EL1, 0x8000_0000));
+            hv::mach_timebase_info(&mut tb);
+        }
+        let offset = unsafe { hv::mach_absolute_time() };
+        ok("vtimer offset", unsafe { hv::hv_vcpu_set_vtimer_offset(vcpu, offset) });
+        Vm {
+            vcpu,
+            exit,
+            ram,
+            offset,
+            freq: host_freq(),
+            tb: (tb.numer as u64, tb.denom as u64),
+            clock,
+            started,
+            line: Vec::new(),
+            stats: Stats::default(),
+            gic: gic::Gic::new(),
+            commands: VecDeque::new(),
+            current: 0,
+            results: Vec::new(),
+            snapshot_to: None,
+            ready_at: None,
+            done: false,
+            quiet: false,
+            trace: Default::default(),
+        }
+    }
+
     fn reg(&self, r: u32) -> u64 {
         let mut v = 0;
         ok("get_reg", unsafe { hv::hv_vcpu_get_reg(self.vcpu, r, &mut v) });
@@ -343,6 +411,10 @@ impl Vm {
     fn guest_now(&self) -> u64 {
         unsafe { hv::mach_absolute_time() - self.offset }
     }
+    fn set_guest_now(&mut self, ticks: u64) {
+        self.offset = unsafe { hv::mach_absolute_time() } - ticks;
+        ok("set_vtimer_offset", unsafe { hv::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset) });
+    }
 
     fn idle(&mut self) {
         self.stats.wfi += 1;
@@ -360,10 +432,7 @@ impl Vm {
             Clock::Jump => {
                 self.stats.jumps += 1;
                 self.stats.skipped_ticks += deadline - now;
-                self.offset = unsafe { hv::mach_absolute_time() } - deadline;
-                ok("set_vtimer_offset", unsafe {
-                    hv::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset)
-                });
+                self.set_guest_now(deadline);
             }
             Clock::Real => {
                 let (n, d) = self.tb;
@@ -378,20 +447,13 @@ impl Vm {
         }
         let b = value as u8;
         if b == b'\n' {
-            let text = String::from_utf8_lossy(&self.line).into_owned();
-            let host_ms = self.started.elapsed().as_secs_f64() * 1e3;
-            let guest_s = self.guest_now() as f64 / self.freq as f64;
-            println!("host {host_ms:>9.1} ms | guest {guest_s:>11.3} s | {text}");
-            if let Some(rest) = text.split("glimpse-init: sleep ").nth(1) {
-                let nums: Vec<f64> = rest
-                    .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                    .filter_map(|t| t.parse().ok())
-                    .collect();
-                if let [asked, saw] = nums[..] {
-                    self.sleeps.push((asked, saw));
-                }
+            if !self.quiet {
+                let text = String::from_utf8_lossy(&self.line);
+                let host_ms = self.started.elapsed().as_secs_f64() * 1e3;
+                let guest_s = self.guest_now() as f64 / self.freq as f64;
+                println!("host {host_ms:>9.1} ms | guest {guest_s:>11.3} s | {text}");
+                let _ = std::io::stdout().flush();
             }
-            let _ = std::io::stdout().flush();
             self.line.clear();
         } else if b != b'\r' {
             self.line.push(b);
@@ -405,6 +467,39 @@ impl Vm {
         }
     }
 
+    fn dev_read(&mut self, off: u64) -> u64 {
+        if off != 0 {
+            return 0;
+        }
+        if let Some(dir) = self.snapshot_to.take() {
+            let t0 = Instant::now();
+            self.snapshot(&dir);
+            println!("snapshot: wrote {} in {:.1} ms", dir.display(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        if self.ready_at.is_none() {
+            self.ready_at = Some(self.started.elapsed());
+            if std::env::var_os("GLIMPSE_TRACE").is_some() {
+                eprintln!("ready after {} exits: {:?}", self.stats.exits, self.trace);
+            }
+        }
+        match self.commands.pop_front() {
+            Some(ms) => {
+                self.current = ms;
+                ms
+            }
+            None => {
+                self.done = true;
+                DONE
+            }
+        }
+    }
+
+    fn dev_write(&mut self, off: u64, v: u64) {
+        if off == 8 {
+            self.results.push((self.current, v));
+        }
+    }
+
     fn mmio(&mut self, syndrome: u64, addr: u64) -> Result<(), String> {
         let iss_valid = syndrome & (1 << 24) != 0;
         if !iss_valid {
@@ -414,7 +509,13 @@ impl Vm {
         let write = syndrome & (1 << 6) != 0;
         let size = 1u64 << ((syndrome >> 22) & 3);
         let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
-        let value = if write && rt != 31 { Some(self.reg(hv::REG_X0 + rt) & mask) } else if write { Some(0) } else { None };
+        let value = if write && rt != 31 {
+            Some(self.reg(hv::REG_X0 + rt) & mask)
+        } else if write {
+            Some(0)
+        } else {
+            None
+        };
         let result = if (UART..UART + UART_SIZE).contains(&addr) {
             match value {
                 Some(v) => {
@@ -422,6 +523,14 @@ impl Vm {
                     0
                 }
                 None => self.uart_read(addr - UART),
+            }
+        } else if (DEV..DEV + DEV_SIZE).contains(&addr) {
+            match value {
+                Some(v) => {
+                    self.dev_write(addr - DEV, v);
+                    0
+                }
+                None => self.dev_read(addr - DEV),
             }
         } else if (GIC_DIST..GIC_DIST + gic::DIST_SIZE).contains(&addr) {
             self.stats.gic_traps += 1;
@@ -448,7 +557,13 @@ impl Vm {
         let op1 = (syndrome >> 14) & 7;
         let crn = (syndrome >> 10) & 0xf;
         let crm = (syndrome >> 1) & 0xf;
-        let write = if read { None } else if rt == 31 { Some(0) } else { Some(self.reg(hv::REG_X0 + rt)) };
+        let write = if read {
+            None
+        } else if rt == 31 {
+            Some(0)
+        } else {
+            Some(self.reg(hv::REG_X0 + rt))
+        };
         let value = match self.gic.sysreg(op0, op1, crn, crm, op2, write) {
             Some((v, eoi)) => {
                 self.stats.gic_traps += 1;
@@ -458,7 +573,10 @@ impl Vm {
                 v
             }
             None => {
-                eprintln!("sysreg {} S{op0}_{op1}_C{crn}_C{crm}_{op2}: ignored", if read { "read" } else { "write" });
+                eprintln!(
+                    "sysreg {} S{op0}_{op1}_C{crn}_C{crm}_{op2}: ignored",
+                    if read { "read" } else { "write" }
+                );
                 0
             }
         };
@@ -487,9 +605,24 @@ impl Vm {
             ok("set_pending_interrupt", unsafe {
                 hv::hv_vcpu_set_pending_interrupt(self.vcpu, hv::INTERRUPT_IRQ, line)
             });
+            let t_run = Instant::now();
             ok("hv_vcpu_run", unsafe { hv::hv_vcpu_run(self.vcpu) });
+            let dt = t_run.elapsed().as_secs_f64() * 1e3;
             self.stats.exits += 1;
             let exit = unsafe { &*self.exit };
+            if self.ready_at.is_none() {
+                let kind = match (exit.reason, (exit.exception.syndrome >> 26) & 0x3f) {
+                    (hv::EXIT_VTIMER_ACTIVATED, _) => "vtimer",
+                    (_, EC_WFX) => "wfx",
+                    (_, EC_SYSREG) => "sysreg",
+                    (_, EC_DABT_LOWER) => "mmio",
+                    (_, EC_HVC64) => "hvc",
+                    _ => "other",
+                };
+                let e = self.trace.entry(kind).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += dt;
+            }
             match exit.reason {
                 hv::EXIT_CANCELED => {}
                 hv::EXIT_VTIMER_ACTIVATED => {
@@ -512,7 +645,12 @@ impl Vm {
                             }
                         }
                         EC_SYSREG => self.sysreg(syndrome),
-                        EC_DABT_LOWER => self.mmio(syndrome, addr)?,
+                        EC_DABT_LOWER => {
+                            self.mmio(syndrome, addr)?;
+                            if self.done {
+                                return Ok("journey done");
+                            }
+                        }
                         ec => {
                             return Err(format!(
                                 "unhandled exception ec=0x{ec:x} syndrome=0x{syndrome:x} pc=0x{:x}",
@@ -525,29 +663,160 @@ impl Vm {
             }
         }
     }
+
+    fn cpu_state(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for r in 0..=hv::REG_CPSR {
+            v.push(self.reg(r));
+        }
+        for r in 0..32 {
+            let mut q = 0u128;
+            ok("get_simd", unsafe { hv::hv_vcpu_get_simd_fp_reg(self.vcpu, r, &mut q) });
+            v.push(q as u64);
+            v.push((q >> 64) as u64);
+        }
+        for &(_, id) in sysregs::SYS_REGS {
+            let mut x = 0;
+            let r = unsafe { hv::hv_vcpu_get_sys_reg(self.vcpu, id, &mut x) };
+            v.push(if r == 0 { 1 } else { 0 });
+            v.push(x);
+        }
+        let mut masked = false;
+        ok("get_vtimer_mask", unsafe { hv::hv_vcpu_get_vtimer_mask(self.vcpu, &mut masked) });
+        v.push(masked as u64);
+        v.push(self.guest_now());
+        v
+    }
+
+    fn set_cpu_state(&mut self, v: &[u64]) -> usize {
+        let mut i = 0;
+        let mut rejected = 0;
+        for &(_, id) in sysregs::SYS_REGS {
+            let base = hv::REG_CPSR as usize + 1 + 64 + i * 2;
+            if v[base] == 1 && unsafe { hv::hv_vcpu_set_sys_reg(self.vcpu, id, v[base + 1]) } != 0 {
+                rejected += 1;
+            }
+            i += 1;
+        }
+        for r in 0..=hv::REG_CPSR {
+            self.set_reg(r, v[r as usize]);
+        }
+        for r in 0..32usize {
+            let base = hv::REG_CPSR as usize + 1 + r * 2;
+            let q = (v[base] as u128) | ((v[base + 1] as u128) << 64);
+            ok("set_simd", unsafe { set_simd(self.vcpu, r as u32, q) });
+        }
+        let tail = hv::REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2;
+        ok("set_vtimer_mask", unsafe { hv::hv_vcpu_set_vtimer_mask(self.vcpu, v[tail] != 0) });
+        self.set_guest_now(v[tail + 1]);
+        rejected
+    }
+
+    fn snapshot(&self, dir: &Path) {
+        std::fs::create_dir_all(dir).expect("snapshot dir");
+        let mem = std::fs::File::create(dir.join("mem.raw")).expect("mem.raw");
+        mem.set_len(RAM_SIZE as u64).expect("set_len");
+        let ram = unsafe { std::slice::from_raw_parts(self.ram, RAM_SIZE) };
+        let mut written = 0;
+        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
+            let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            if words.iter().any(|&w| w != 0) {
+                mem.write_all_at(chunk, (k * CHUNK) as u64).expect("write mem");
+                written += 1;
+            }
+        }
+        let mut state = self.cpu_state();
+        let gic = self.gic.save();
+        state.push(gic.len() as u64);
+        state.extend(gic);
+        let bytes: Vec<u8> = state.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
+        println!(
+            "snapshot: {} of {} memory chunks are non-zero ({} MB)",
+            written,
+            RAM_SIZE / CHUNK,
+            written * CHUNK >> 20
+        );
+    }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 {
-        eprintln!("usage: linux <kernel Image> <initrd> <jump|real> [sleep ms ...]");
-        return ExitCode::from(2);
+unsafe fn set_simd(vcpu: hv::hv_vcpu_t, reg: u32, q: u128) -> hv::hv_return_t {
+    let f = hv::hv_vcpu_set_simd_fp_reg as *const () as usize;
+    let ret: u64;
+    unsafe {
+        std::arch::asm!(
+            "fmov d0, {lo}",
+            "mov v0.d[1], {hi}",
+            "blr {f}",
+            f = in(reg) f,
+            lo = in(reg) q as u64,
+            hi = in(reg) (q >> 64) as u64,
+            inout("x0") vcpu => ret,
+            in("x1") reg as u64,
+            clobber_abi("C"),
+        );
     }
-    let kernel = std::fs::read(&args[1]).expect("read kernel");
-    let initrd = std::fs::read(&args[2]).expect("read initrd");
-    let clock = match args[3].as_str() {
+    ret as hv::hv_return_t
+}
+
+fn map_snapshot(dir: &Path) -> *mut u8 {
+    let f = std::fs::File::open(dir.join("mem.raw")).expect("open mem.raw");
+    let p = unsafe { hv::mmap(std::ptr::null_mut(), RAM_SIZE, PROT_RW, MAP_PRIVATE, f.as_raw_fd(), 0) };
+    assert!(p as isize != -1, "mmap mem.raw");
+    p.cast()
+}
+
+fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
+    let bytes = std::fs::read(dir.join("state.bin")).expect("state.bin");
+    let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let cpu_len = hv::REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2 + 2;
+    let gic_len = words[cpu_len] as usize;
+    let gic = gic::Gic::load(&words[cpu_len + 1..cpu_len + 1 + gic_len]);
+    (words[..cpu_len].to_vec(), gic)
+}
+
+fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
+    for &(ms, ns) in results {
+        let saw = ns as f64 / 1e6;
+        if saw < ms as f64 {
+            failures.push(format!("{ms} ms sleep woke early at {saw:.3} ms"));
+        }
+        if clock == Clock::Jump && saw - ms as f64 >= 1.0 {
+            failures.push(format!("{ms} ms sleep woke {:.3} ms late", saw - ms as f64));
+        }
+    }
+}
+
+fn parse_clock(s: &str) -> Clock {
+    match s {
         "jump" => Clock::Jump,
         "real" => Clock::Real,
         other => panic!("unknown clock mode {other}"),
-    };
-    let sleeps = args[4..].join(" ");
+    }
+}
+
+fn print_results(results: &[(u64, u64)]) {
+    for &(ms, ns) in results {
+        println!("  sleep {ms} ms, guest saw {:.3} ms", ns as f64 / 1e6);
+    }
+}
+
+fn boot(args: &[String]) -> ExitCode {
+    let kernel = std::fs::read(&args[0]).expect("read kernel");
+    let initrd = std::fs::read(&args[1]).expect("read initrd");
+    let clock = parse_clock(&args[2]);
+    let mut rest = &args[3..];
+    let mut snapshot_to = None;
+    if rest.first().map(String::as_str) == Some("--snapshot") {
+        snapshot_to = Some(PathBuf::from(&rest[1]));
+        rest = &rest[2..];
+    }
+    let commands: VecDeque<u64> = rest.iter().map(|a| a.parse().expect("sleep ms")).collect();
     let seed = 4417;
 
     let started = Instant::now();
-    unsafe {
-        ok("hv_vm_create", hv::hv_vm_create(std::ptr::null_mut()));
-    }
-    let ram = unsafe { alloc_zeroed(Layout::from_size_align(RAM_SIZE, 0x4000).unwrap()) };
+    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
+    let ram = unsafe { alloc_zeroed(Layout::from_size_align(RAM_SIZE, CHUNK).unwrap()) };
     let ram_slice = unsafe { std::slice::from_raw_parts_mut(ram, RAM_SIZE) };
     let text_offset = u64::from_le_bytes(kernel[8..16].try_into().unwrap());
     let kernel_at = text_offset as usize;
@@ -555,51 +824,14 @@ fn main() -> ExitCode {
     let initrd_at = INITRD_OFFSET as usize;
     ram_slice[initrd_at..initrd_at + initrd.len()].copy_from_slice(&initrd);
     let initrd_range = (RAM_BASE + INITRD_OFFSET, RAM_BASE + INITRD_OFFSET + initrd.len() as u64);
-    let bootargs = format!(
-        "earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 rdinit=/init -- {sleeps}"
-    );
+    let bootargs = format!("earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 rdinit=/init");
     let dtb = device_tree(&bootargs, initrd_range, gic::DIST_SIZE, gic::REDIST_SIZE, seed);
     let dtb_at = DTB_OFFSET as usize;
     ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
 
-    let mut vcpu = 0;
-    let mut exit = std::ptr::null_mut();
-    let mut tb = hv::mach_timebase_info { numer: 0, denom: 0 };
-    unsafe {
-        ok("hv_vm_map", hv::hv_vm_map(ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX));
-        ok("hv_vcpu_create", hv::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()));
-        ok("mpidr", hv::hv_vcpu_set_sys_reg(vcpu, hv::SYS_REG_MPIDR_EL1, 0x8000_0000));
-        hv::mach_timebase_info(&mut tb);
-    }
-    let offset = unsafe { hv::mach_absolute_time() };
-    ok("vtimer offset", unsafe { hv::hv_vcpu_set_vtimer_offset(vcpu, offset) });
-
-    let mut vm = Vm {
-        vcpu,
-        exit,
-        offset,
-        freq: 24_000_000,
-        tb: (tb.numer as u64, tb.denom as u64),
-        clock,
-        started,
-        line: Vec::new(),
-        stats: Stats {
-            exits: 0,
-            wfi: 0,
-            jumps: 0,
-            skipped_ticks: 0,
-            vtimer_exits: 0,
-            sysreg_traps: 0,
-            gic_traps: 0,
-        },
-        gic: gic::Gic::new(),
-        sleeps: Vec::new(),
-    };
-    let mut freq = 0u64;
-    unsafe {
-        std::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
-    }
-    vm.freq = freq;
+    let mut vm = Vm::new(ram, clock, started);
+    vm.commands = commands;
+    vm.snapshot_to = snapshot_to;
     vm.set_reg(hv::REG_X0, RAM_BASE + DTB_OFFSET);
     vm.set_reg(1, 0);
     vm.set_reg(2, 0);
@@ -608,37 +840,109 @@ fn main() -> ExitCode {
     vm.set_reg(hv::REG_CPSR, CPSR_EL1H_MASKED);
 
     let result = vm.run();
-    let host = started.elapsed().as_secs_f64();
-    let guest = vm.guest_now() as f64 / vm.freq as f64;
+    let host = started.elapsed().as_secs_f64() * 1e3;
+    let ready = vm.ready_at.map(|d| d.as_secs_f64() * 1e3).unwrap_or(f64::NAN);
+    print_results(&vm.results);
     let s = &vm.stats;
-    println!();
     println!(
-        "clock={} host={host:.3} s guest={guest:.3} s exits={} wfi={} jumps={} skipped={:.3} s vtimer_exits={} sysreg_traps={} gic_traps={}",
+        "boot clock={} ready={ready:.1} ms total={host:.1} ms exits={} jumps={} skipped={:.3} s",
         if clock == Clock::Jump { "jump" } else { "real" },
         s.exits,
-        s.wfi,
         s.jumps,
-        s.skipped_ticks as f64 / vm.freq as f64,
-        s.vtimer_exits,
-        s.sysreg_traps,
-        s.gic_traps
+        s.skipped_ticks as f64 / vm.freq as f64
     );
     let mut failures = Vec::new();
-    let asked: f64 = vm.sleeps.iter().map(|s| s.0).sum();
-    for &(a, saw) in &vm.sleeps {
-        if saw < a {
-            failures.push(format!("{a} ms sleep woke early at {saw} ms"));
+    check(clock, &vm.results, &mut failures);
+    finish(result, failures)
+}
+
+fn worlds(args: &[String]) -> ExitCode {
+    let dir = PathBuf::from(&args[0]);
+    let clock = parse_clock(&args[1]);
+    let n: usize = args[2].parse().expect("world count");
+    let commands: VecDeque<u64> = args[3..].iter().map(|a| a.parse().expect("sleep ms")).collect();
+
+    let process_start = Instant::now();
+    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
+    let (cpu, gic) = read_state(&dir);
+    let mut vm = Vm::new(map_snapshot(&dir), clock, process_start);
+    vm.quiet = true;
+    let first_setup = process_start.elapsed();
+
+    let mut failures = Vec::new();
+    let mut restores = Vec::new();
+    let mut totals = Vec::new();
+    let mut reference: Option<Vec<(u64, u64)>> = None;
+    for w in 0..n {
+        let t0 = Instant::now();
+        if w > 0 {
+            unsafe {
+                ok("hv_vm_unmap", hv::hv_vm_unmap(RAM_BASE, RAM_SIZE));
+                hv::munmap(vm.ram.cast(), RAM_SIZE);
+            }
+            vm.ram = map_snapshot(&dir);
+            ok("hv_vm_map", unsafe {
+                hv::hv_vm_map(vm.ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX)
+            });
         }
-        if clock == Clock::Jump && saw - a >= 1.0 {
-            failures.push(format!("{a} ms sleep woke {:.3} ms late", saw - a));
+        let rejected = vm.set_cpu_state(&cpu);
+        if w == 0 && rejected > 0 {
+            println!("note: {rejected} system registers were rejected on restore");
         }
+        vm.gic = gic::Gic::load(&gic.save());
+        vm.commands = commands.clone();
+        vm.results.clear();
+        vm.done = false;
+        vm.started = t0;
+        vm.ready_at = None;
+        vm.stats = Stats::default();
+        vm.trace.clear();
+        let restore = t0.elapsed();
+        let result = vm.run();
+        let total = t0.elapsed();
+        if let Err(e) = &result {
+            failures.push(format!("world {w}: {e}"));
+            break;
+        }
+        if vm.results.len() != commands.len() {
+            failures.push(format!("world {w}: {} of {} commands ran", vm.results.len(), commands.len()));
+        }
+        check(clock, &vm.results, &mut failures);
+        if reference.is_none() {
+            reference = Some(vm.results.clone());
+            print_results(&vm.results);
+        }
+        restores.push(restore.as_secs_f64() * 1e3);
+        totals.push((vm.ready_at.unwrap_or_default().as_secs_f64() * 1e3, total.as_secs_f64() * 1e3));
     }
-    if clock == Clock::Jump && host * 1e3 >= asked / 5.0 {
-        failures.push(format!("host time {host:.3} s is not 5x below the {asked} ms of sleeps"));
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let mut ready: Vec<f64> = totals.iter().map(|t| t.0).collect();
+    let mut total: Vec<f64> = totals.iter().map(|t| t.1).collect();
+    let max_ready = ready.iter().cloned().fold(0.0, f64::max);
+    println!(
+        "worlds n={} clock={} process_setup={:.1} ms restore_median={:.3} ms ready_median={:.3} ms ready_max={:.3} ms world_total_median={:.1} ms all={:.1} ms",
+        totals.len(),
+        if clock == Clock::Jump { "jump" } else { "real" },
+        first_setup.as_secs_f64() * 1e3,
+        median(&mut restores),
+        median(&mut ready),
+        max_ready,
+        median(&mut total),
+        process_start.elapsed().as_secs_f64() * 1e3
+    );
+    if max_ready >= 5.0 {
+        failures.push(format!("a world took {max_ready:.3} ms to reach ready (limit 5 ms)"));
     }
+    finish(Ok("all worlds done"), failures)
+}
+
+fn finish(result: Result<&'static str, String>, failures: Vec<String>) -> ExitCode {
     match result {
         Ok(why) => {
-            println!("guest stopped: {why}");
+            println!("stopped: {why}");
             for f in &failures {
                 println!("FAIL: {f}");
             }
@@ -647,6 +951,19 @@ fn main() -> ExitCode {
         Err(e) => {
             println!("FAIL: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("boot") if args.len() >= 5 => boot(&args[2..]),
+        Some("worlds") if args.len() >= 5 => worlds(&args[2..]),
+        _ => {
+            eprintln!("usage: linux boot <kernel> <initrd> <jump|real> [--snapshot DIR] [ms ...]");
+            eprintln!("       linux worlds <DIR> <jump|real> <count> [ms ...]");
+            ExitCode::from(2)
         }
     }
 }

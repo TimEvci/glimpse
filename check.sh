@@ -6,4 +6,5 @@ export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
 "$CARGO_HOME/bin/cargo" build --release --quiet
 codesign -f -s - --entitlements entitlements.plist target/release/glimpse-proto 2>/dev/null
 target/release/glimpse-proto "$@"
-sh boot.sh jump 1000 1 16 16 100 1000 60000 3600000 | grep -E "glimpse-init|clock=|stopped|FAIL"
+sh boot.sh jump --snapshot target/snap 1 16 16 100 1000 60000 3600000 2>/dev/null | grep -E "^ |^boot|snapshot|stopped|FAIL"
+sh boot.sh worlds target/snap jump 20 1 16 16 100 1000 60000 3600000 2>/dev/null | grep -E "^worlds|stopped|FAIL|note"

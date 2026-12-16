@@ -44,6 +44,44 @@ impl Gic {
         }
     }
 
+    pub fn save(&self) -> Vec<u64> {
+        let mut v = vec![
+            self.dist_ctlr,
+            self.enabled,
+            self.pending,
+            self.active,
+            self.group,
+            self.pmr,
+            self.bpr1,
+            self.igrpen1,
+            self.icc_ctlr,
+        ];
+        v.extend(self.cfg.iter().map(|&c| c as u64));
+        v.extend(self.prio.iter().map(|&p| p as u64));
+        v.push(self.running.len() as u64);
+        for r in &self.running {
+            v.push(r.0 as u64);
+            v.push(r.1 as u64);
+        }
+        v
+    }
+
+    pub fn load(v: &[u64]) -> Gic {
+        let mut g = Gic::new();
+        [g.dist_ctlr, g.enabled, g.pending, g.active, g.group, g.pmr, g.bpr1, g.igrpen1, g.icc_ctlr] =
+            v[..9].try_into().unwrap();
+        for i in 0..4 {
+            g.cfg[i] = v[9 + i] as u32;
+        }
+        for i in 0..NR_IRQS {
+            g.prio[i] = v[13 + i] as u8;
+        }
+        let n = v[13 + NR_IRQS] as usize;
+        let base = 14 + NR_IRQS;
+        g.running = (0..n).map(|k| (v[base + 2 * k] as usize, v[base + 2 * k + 1] as u8)).collect();
+        g
+    }
+
     pub fn raise(&mut self, intid: usize) {
         self.pending |= 1 << intid;
     }

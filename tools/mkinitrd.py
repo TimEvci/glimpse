@@ -13,6 +13,7 @@ blob = b"".join([
     entry("dev", 0o040755),
     entry("dev/console", 0o020600, rdev=(5, 1)),
     entry("dev/kmsg", 0o020644, rdev=(1, 11)),
+    entry("dev/mem", 0o020600, rdev=(1, 1)),
     entry("init", 0o100755, init),
     entry("TRAILER!!!", 0),
 ])

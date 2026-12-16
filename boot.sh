@@ -8,4 +8,9 @@ mkdir -p target
 python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
 "$CARGO_HOME/bin/cargo" build --release --quiet --bin linux
 codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
-target/release/linux "$KERNEL" target/initrd.cpio "$@"
+if [ "${1:-}" = worlds ]; then
+  shift
+  target/release/linux worlds "$@"
+else
+  target/release/linux boot "$KERNEL" target/initrd.cpio "$@"
+fi
