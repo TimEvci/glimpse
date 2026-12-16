@@ -1,0 +1,41 @@
+<!doctype html>
+<style>
+#box { width: 50px; height: 50px; background: red; transition: transform 500ms; }
+.anim { animation: slide 2s linear; }
+@keyframes slide { from { transform: translateX(0); } to { transform: translateX(300px); } }
+</style>
+<div id="box"></div>
+<script>
+const t0 = performance.now();
+const log = (m) => console.log("GLIMPSE " + m);
+const box = document.getElementById("box");
+const since = (s) => (performance.now() - s).toFixed(1);
+function animation() {
+  const s = performance.now();
+  box.addEventListener("animationend", () => { log("animation_2000 " + since(s)); timers(); }, { once: true });
+  box.classList.add("anim");
+}
+function timers() {
+  const s = performance.now();
+  let n = 0;
+  (function tick() {
+    if (++n <= 10) setTimeout(tick, 100);
+    else { log("timeouts_10x100 " + since(s)); transition(); }
+  })();
+}
+function transition() {
+  const s = performance.now();
+  box.addEventListener("transitionend", () => { log("transition_500 " + since(s)); frames(); }, { once: true });
+  box.addEventListener("click", () => { box.style.transform = "scale(2)"; }, { once: true });
+  box.click();
+}
+function frames() {
+  const s = performance.now();
+  let n = 0;
+  (function f() {
+    if (++n < 120) requestAnimationFrame(f);
+    else { log("raf_120_frames " + since(s)); log("DONE " + since(t0)); }
+  })();
+}
+requestAnimationFrame(() => requestAnimationFrame(animation));
+</script>

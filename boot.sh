@@ -5,7 +5,12 @@ export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
 KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
 (cd guest-init && "$CARGO_HOME/bin/cargo" build --release --quiet)
 mkdir -p target
-python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
+ROOTFS="${ROOTFS:-}"
+if [ -n "$ROOTFS" ]; then
+  python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio --rootfs "$ROOTFS" --file journey.html=guest/journey.html
+else
+  python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
+fi
 "$CARGO_HOME/bin/cargo" build --release --quiet --bin linux
 codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
 if [ "${1:-}" = worlds ]; then

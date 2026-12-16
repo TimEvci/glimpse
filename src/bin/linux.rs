@@ -87,9 +87,9 @@ mod hv {
 }
 
 const RAM_BASE: u64 = 0x4000_0000;
-const RAM_SIZE: usize = 512 << 20;
+const RAM_SIZE: usize = 2048 << 20;
 const INITRD_OFFSET: u64 = 0x0800_0000;
-const DTB_OFFSET: u64 = 0x0c00_0000;
+const DTB_OFFSET: u64 = 0x0400_0000;
 const GIC_DIST: u64 = 0x0800_0000;
 const GIC_REDIST: u64 = 0x080a_0000;
 const UART: u64 = 0x0900_0000;
@@ -97,6 +97,8 @@ const UART_SIZE: u64 = 0x1000;
 const DEV: u64 = 0x0a00_0000;
 const DEV_SIZE: u64 = 0x1000;
 const DONE: u64 = u64::MAX;
+const BROWSER: u64 = 1 << 62;
+const FAILED: u64 = u64::MAX - 1;
 const CHUNK: usize = 0x4000;
 const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_PRIVATE: i32 = 0x02;
@@ -777,6 +779,12 @@ fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
 
 fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
     for &(ms, ns) in results {
+        if ms == BROWSER {
+            if ns == FAILED {
+                failures.push("browser journey failed".into());
+            }
+            continue;
+        }
         let saw = ns as f64 / 1e6;
         if saw < ms as f64 {
             failures.push(format!("{ms} ms sleep woke early at {saw:.3} ms"));
@@ -785,6 +793,10 @@ fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
             failures.push(format!("{ms} ms sleep woke {:.3} ms late", saw - ms as f64));
         }
     }
+}
+
+fn parse_cmd(a: &str) -> u64 {
+    if a == "browser" { BROWSER } else { a.parse().expect("sleep ms or 'browser'") }
 }
 
 fn parse_clock(s: &str) -> Clock {
@@ -797,6 +809,10 @@ fn parse_clock(s: &str) -> Clock {
 
 fn print_results(results: &[(u64, u64)]) {
     for &(ms, ns) in results {
+        if ms == BROWSER {
+            println!("  browser journey, guest saw {:.3} ms", ns as f64 / 1e6);
+            continue;
+        }
         println!("  sleep {ms} ms, guest saw {:.3} ms", ns as f64 / 1e6);
     }
 }
@@ -811,7 +827,7 @@ fn boot(args: &[String]) -> ExitCode {
         snapshot_to = Some(PathBuf::from(&rest[1]));
         rest = &rest[2..];
     }
-    let commands: VecDeque<u64> = rest.iter().map(|a| a.parse().expect("sleep ms")).collect();
+    let commands: VecDeque<u64> = rest.iter().map(|a| parse_cmd(a)).collect();
     let seed = 4417;
 
     let started = Instant::now();
@@ -860,7 +876,7 @@ fn worlds(args: &[String]) -> ExitCode {
     let dir = PathBuf::from(&args[0]);
     let clock = parse_clock(&args[1]);
     let n: usize = args[2].parse().expect("world count");
-    let commands: VecDeque<u64> = args[3..].iter().map(|a| a.parse().expect("sleep ms")).collect();
+    let commands: VecDeque<u64> = args[3..].iter().map(|a| parse_cmd(a)).collect();
 
     let process_start = Instant::now();
     ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
@@ -933,8 +949,9 @@ fn worlds(args: &[String]) -> ExitCode {
         median(&mut total),
         process_start.elapsed().as_secs_f64() * 1e3
     );
-    if max_ready >= 5.0 {
-        failures.push(format!("a world took {max_ready:.3} ms to reach ready (limit 5 ms)"));
+    let limit: f64 = std::env::var("GLIMPSE_READY_LIMIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+    if max_ready >= limit {
+        failures.push(format!("a world took {max_ready:.3} ms to reach ready (limit {limit} ms)"));
     }
     finish(Ok("all worlds done"), failures)
 }
