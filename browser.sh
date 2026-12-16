@@ -11,3 +11,7 @@ echo "== worlds from snapshot"
 export GLIMPSE_READY_LIMIT_MS=20
 target/release/linux worlds target/snap-browser jump 5 browser 2>/dev/null | grep -E "^worlds|^  |FAIL"
 target/release/linux worlds target/snap-browser real 2 browser 2>/dev/null | grep -E "^worlds|^  |FAIL"
+echo "== warm snapshot: browser started and page loaded"
+sh boot.sh jump --snapshot target/snap-warm --after 1 launch run 2>/dev/null | grep -E "glimpse-init: browser|^boot|^  |snapshot|FAIL"
+target/release/linux worlds target/snap-warm jump 10 run 2>/dev/null | grep -E "^worlds|^  |FAIL"
+target/release/linux worlds target/snap-warm real 2 run 2>/dev/null | grep -E "^worlds|^  |FAIL"

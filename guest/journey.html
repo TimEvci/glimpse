@@ -6,7 +6,7 @@
 </style>
 <div id="box"></div>
 <script>
-const t0 = performance.now();
+let t0 = performance.now();
 const log = (m) => console.log("GLIMPSE " + m);
 const box = document.getElementById("box");
 const since = (s) => (performance.now() - s).toFixed(1);
@@ -37,5 +37,11 @@ function frames() {
     else { log("raf_120_frames " + since(s)); log("DONE " + since(t0)); }
   })();
 }
-requestAnimationFrame(() => requestAnimationFrame(animation));
+window.start = () => {
+  t0 = performance.now();
+  requestAnimationFrame(() => requestAnimationFrame(animation));
+  return "started";
+};
+addEventListener("load", () => log("ready"));
+if (!location.hash.includes("wait")) start();
 </script>

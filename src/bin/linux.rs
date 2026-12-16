@@ -98,6 +98,8 @@ const DEV: u64 = 0x0a00_0000;
 const DEV_SIZE: u64 = 0x1000;
 const DONE: u64 = u64::MAX;
 const BROWSER: u64 = 1 << 62;
+const LAUNCH: u64 = BROWSER | 1;
+const RUN: u64 = BROWSER | 2;
 const FAILED: u64 = u64::MAX - 1;
 const CHUNK: usize = 0x4000;
 const PROT_RW: i32 = 0x1 | 0x2;
@@ -348,6 +350,8 @@ struct Vm {
     ready_at: Option<Duration>,
     done: bool,
     quiet: bool,
+    reads: usize,
+    snapshot_after: usize,
     trace: std::collections::BTreeMap<&'static str, (u64, f64)>,
 }
 
@@ -389,6 +393,8 @@ impl Vm {
             ready_at: None,
             done: false,
             quiet: false,
+            reads: 0,
+            snapshot_after: 0,
             trace: Default::default(),
         }
     }
@@ -473,7 +479,10 @@ impl Vm {
         if off != 0 {
             return 0;
         }
-        if let Some(dir) = self.snapshot_to.take() {
+        self.reads += 1;
+        if self.reads > self.snapshot_after
+            && let Some(dir) = self.snapshot_to.take()
+        {
             let t0 = Instant::now();
             self.snapshot(&dir);
             println!("snapshot: wrote {} in {:.1} ms", dir.display(), t0.elapsed().as_secs_f64() * 1e3);
@@ -779,9 +788,9 @@ fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
 
 fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
     for &(ms, ns) in results {
-        if ms == BROWSER {
+        if ms & BROWSER != 0 {
             if ns == FAILED {
-                failures.push("browser journey failed".into());
+                failures.push(format!("{} failed", cmd_name(ms)));
             }
             continue;
         }
@@ -796,7 +805,21 @@ fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
 }
 
 fn parse_cmd(a: &str) -> u64 {
-    if a == "browser" { BROWSER } else { a.parse().expect("sleep ms or 'browser'") }
+    match a {
+        "browser" => BROWSER,
+        "launch" => LAUNCH,
+        "run" => RUN,
+        _ => a.parse().expect("sleep ms, 'browser', 'launch' or 'run'"),
+    }
+}
+
+fn cmd_name(c: u64) -> &'static str {
+    match c {
+        BROWSER => "browser launch and journey",
+        LAUNCH => "browser launch",
+        RUN => "browser journey",
+        _ => "sleep",
+    }
 }
 
 fn parse_clock(s: &str) -> Clock {
@@ -809,8 +832,8 @@ fn parse_clock(s: &str) -> Clock {
 
 fn print_results(results: &[(u64, u64)]) {
     for &(ms, ns) in results {
-        if ms == BROWSER {
-            println!("  browser journey, guest saw {:.3} ms", ns as f64 / 1e6);
+        if ms & BROWSER != 0 {
+            println!("  {}, guest saw {:.3} ms", cmd_name(ms), ns as f64 / 1e6);
             continue;
         }
         println!("  sleep {ms} ms, guest saw {:.3} ms", ns as f64 / 1e6);
@@ -823,8 +846,13 @@ fn boot(args: &[String]) -> ExitCode {
     let clock = parse_clock(&args[2]);
     let mut rest = &args[3..];
     let mut snapshot_to = None;
+    let mut snapshot_after = 0;
     if rest.first().map(String::as_str) == Some("--snapshot") {
         snapshot_to = Some(PathBuf::from(&rest[1]));
+        rest = &rest[2..];
+    }
+    if rest.first().map(String::as_str) == Some("--after") {
+        snapshot_after = rest[1].parse().expect("--after count");
         rest = &rest[2..];
     }
     let commands: VecDeque<u64> = rest.iter().map(|a| parse_cmd(a)).collect();
@@ -848,6 +876,7 @@ fn boot(args: &[String]) -> ExitCode {
     let mut vm = Vm::new(ram, clock, started);
     vm.commands = commands;
     vm.snapshot_to = snapshot_to;
+    vm.snapshot_after = snapshot_after;
     vm.set_reg(hv::REG_X0, RAM_BASE + DTB_OFFSET);
     vm.set_reg(1, 0);
     vm.set_reg(2, 0);
