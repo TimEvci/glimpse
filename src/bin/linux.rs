@@ -13,6 +13,8 @@ mod case;
 mod gic;
 #[path = "../json.rs"]
 mod json;
+#[path = "../memscan.rs"]
+mod memscan;
 #[path = "../sha256.rs"]
 mod sha256;
 #[path = "../sysregs.rs"]
@@ -1065,26 +1067,6 @@ struct Branch {
     memory_hits: std::collections::BTreeMap<String, usize>,
 }
 
-fn count(hay: &[u8], needle: &[u8]) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let first = needle[0];
-    let mut n = 0;
-    let mut i = 0;
-    while let Some(p) = hay[i..].iter().position(|&b| b == first) {
-        let at = i + p;
-        if hay[at..].starts_with(needle) {
-            n += 1;
-        }
-        i = at + 1;
-        if i + needle.len() > hay.len() {
-            break;
-        }
-    }
-    n
-}
-
 fn case_run(args: &[String]) -> ExitCode {
     let path = &args[0];
     let no_cache = args.iter().any(|a| a == "--no-cache");
@@ -1145,6 +1127,7 @@ fn case_run(args: &[String]) -> ExitCode {
     }
 
     let process_start = Instant::now();
+    let snapshot_extents = memscan::file_data_extents_path(&dir.join("mem.raw"), RAM_SIZE).ok();
     let (cpu, gic) = read_state(&dir);
     let mut vm = Vm::<Platform>::new(map_snapshot(&dir), Clock::Jump, process_start);
     vm.quiet = true;
@@ -1206,15 +1189,14 @@ fn case_run(args: &[String]) -> ExitCode {
                 b.errors.push(l.clone());
             }
         }
-        let ram = unsafe { std::slice::from_raw_parts(vm.ram, RAM_SIZE) };
-        for needle in c.memory_needles(&name) {
-            let latin1 = count(ram, needle.as_bytes());
-            let utf16: Vec<u8> = needle
-                .encode_utf16()
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-            b.memory_hits
-                .insert(needle.clone(), latin1 + count(ram, &utf16));
+        let needles = c.memory_needles(&name);
+        if !needles.is_empty() {
+            let matcher = memscan::MultiMatcher::new(&needles);
+            for (needle, hits) in
+                unsafe { matcher.scan_memory(vm.ram, RAM_SIZE, snapshot_extents.as_deref()) }
+            {
+                b.memory_hits.insert(needle, hits);
+            }
         }
         branches.push((name, b));
     }
