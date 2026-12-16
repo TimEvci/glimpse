@@ -454,7 +454,7 @@ fn main() {
         }
         let r = match c {
             BROWSER => timed(|| {
-                let ok = Browser::launch(&mut kmsg, "file:///journey.html").is_some_and(|mut b| {
+                let ok = Browser::launch(&mut kmsg, "file:///journey.html#wait").is_some_and(|mut b| {
                     let ok = b.run(&mut kmsg, "").is_some();
                     let _ = b.child.kill();
                     let _ = b.child.wait();
