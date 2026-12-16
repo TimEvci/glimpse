@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - feat/kvm-probe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Hypervisor.framework boundary
+        run: |
+          if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then
+            echo "FAIL: Hypervisor.framework details outside src/hvf.rs"
+            exit 1
+          fi
+
+      - name: Install aarch64-unknown-linux-musl target
+        run: rustup target add aarch64-unknown-linux-musl
+
+      - name: Check probes/kvm
+        working-directory: probes/kvm
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
+          cargo build --release
+
+      - name: Check guest-init
+        working-directory: guest-init
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
+          cargo build --release
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --bin linux
