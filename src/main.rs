@@ -267,7 +267,7 @@ fn main() -> ExitCode {
     let mut vm = Vm::new();
     let mut failures = Vec::new();
 
-    println!("Clock: real (the guest waits in real time, like a browser today)");
+    println!("Clock: real (the host sleeps until the deadline; macOS often oversleeps)");
     println!("{:>8} | {:>12} | {:>12}", "sleep", "guest saw", "wall time");
     for ms in [1, 16, 100, 1000] {
         let s = vm.sleep(ms, Clock::Real);
@@ -287,8 +287,8 @@ fn main() -> ExitCode {
     println!();
     println!("Clock: jump (Glimpse moves the guest clock to the timer deadline)");
     println!(
-        "{:>8} | {:>12} | {:>16} | {:>14} | {:>12} | {:>5}",
-        "sleep", "guest saw", "late by (max)", "wall (median)", "speedup", "exits"
+        "{:>8} | {:>16} | {:>16} | {:>16} | {:>14} | {:>5}",
+        "sleep", "guest saw", "late by (max)", "guest saw spread", "wall (median)", "exits"
     );
     for ms in [1, 16, 100, 1000, 60_000, 3_600_000, 86_400_000] {
         let mut samples: Vec<Sample> = (0..REPS).map(|_| vm.sleep(ms, Clock::Jump)).collect();
@@ -305,17 +305,20 @@ fn main() -> ExitCode {
         if us(max_late, freq) >= 1000.0 {
             failures.push(format!("jump: {ms} ms sleep landed 1 ms or more late"));
         }
+        let lo = samples.iter().map(|s| s.guest_elapsed_ticks).min().unwrap();
+        let hi = samples.iter().map(|s| s.guest_elapsed_ticks).max().unwrap();
         let speedup = ms as f64 / (median.wall.as_secs_f64() * 1000.0);
         if speedup < 10.0 {
             failures.push(format!("jump: {ms} ms sleep was less than 10x faster"));
         }
         println!(
-            "{:>8} | {:>9.3} ms | {:>13.1} µs | {:>11.1} µs | {:>11.0}x | {:>5}",
+            "{:>8} | {:>13.3} ms | {:>13.1} µs | {:>5} ticks/{:.1} µs | {:>11.1} µs | {:>5}",
             human(ms),
             us(median.guest_elapsed_ticks, freq) / 1000.0,
             us(max_late, freq),
+            hi - lo,
+            us(hi - lo, freq),
             median.wall.as_secs_f64() * 1e6,
-            speedup,
             median.wfi_exits
         );
     }
