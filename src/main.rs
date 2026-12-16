@@ -158,7 +158,10 @@ impl Vm {
             let mut tb = hv::mach_timebase_info { numer: 0, denom: 0 };
             hv::mach_timebase_info(&mut tb);
             let offset = hv::mach_absolute_time();
-            ok("set_vtimer_offset", hv::hv_vcpu_set_vtimer_offset(vcpu, offset));
+            ok(
+                "set_vtimer_offset",
+                hv::hv_vcpu_set_vtimer_offset(vcpu, offset),
+            );
             Vm {
                 vcpu,
                 exit,
@@ -170,7 +173,9 @@ impl Vm {
 
     fn reg(&self, r: u32) -> u64 {
         let mut v = 0;
-        ok("get_reg", unsafe { hv::hv_vcpu_get_reg(self.vcpu, r, &mut v) });
+        ok("get_reg", unsafe {
+            hv::hv_vcpu_get_reg(self.vcpu, r, &mut v)
+        });
         v
     }
 
@@ -180,7 +185,9 @@ impl Vm {
 
     fn sys_reg(&self, r: u16) -> u64 {
         let mut v = 0;
-        ok("get_sys_reg", unsafe { hv::hv_vcpu_get_sys_reg(self.vcpu, r, &mut v) });
+        ok("get_sys_reg", unsafe {
+            hv::hv_vcpu_get_sys_reg(self.vcpu, r, &mut v)
+        });
         v
     }
 

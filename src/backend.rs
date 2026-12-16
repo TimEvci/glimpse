@@ -17,8 +17,15 @@ pub struct SysRegAccess {
 /// A decoded guest exit. After `Mmio` and `SysReg`, call `Backend::complete` once with the
 /// read result (any value for a write); the back end writes the target register and steps the PC.
 pub enum Exit {
-    Mmio { addr: u64, size: u64, write: Option<u64> },
-    SysReg { reg: SysRegAccess, write: Option<u64> },
+    Mmio {
+        addr: u64,
+        size: u64,
+        write: Option<u64>,
+    },
+    SysReg {
+        reg: SysRegAccess,
+        write: Option<u64>,
+    },
     Hypercall,
     Idle,
     /// The guest virtual timer fired. The back end masks it until `set_timer_masked(false)`.

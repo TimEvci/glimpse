@@ -35,7 +35,7 @@ fn has_byte(word: u64, splat: u64) -> u64 {
 enum Dispatch {
     Single(u8, u64),
     Few(usize, [u64; 4]),
-    Table([bool; 256]),
+    Table(Box<[bool; 256]>),
 }
 
 struct Matcher {
@@ -73,9 +73,14 @@ impl Matcher {
                 }
                 Dispatch::Few(unique.len(), splats)
             }
-            _ => Dispatch::Table(has_first),
+            _ => Dispatch::Table(Box::new(has_first)),
         };
-        Matcher { patterns, by_first, dispatch, max_len }
+        Matcher {
+            patterns,
+            by_first,
+            dispatch,
+            max_len,
+        }
     }
 
     #[inline(always)]
@@ -209,7 +214,7 @@ fn get_bit(bitmap: &[u64], idx: usize) -> bool {
 
 /// Discover non-hole chunk ranges `[c_start, c_end)` in `file` via `SEEK_DATA`/`SEEK_HOLE`.
 pub fn find_data_extents(file: &File, ram_size: usize, chunk_size: usize) -> Vec<(usize, usize)> {
-    assert!(chunk_size > 0 && ram_size % chunk_size == 0);
+    assert!(chunk_size > 0 && ram_size.is_multiple_of(chunk_size));
     let num_chunks = ram_size / chunk_size;
     let fd = file.as_raw_fd();
     let mut extents: Vec<(usize, usize)> = Vec::new();
@@ -227,7 +232,11 @@ pub fn find_data_extents(file: &File, ram_size: usize, chunk_size: usize) -> Vec
             break;
         }
         let hole = unsafe { unix::lseek(fd, data, unix::SEEK_HOLE) };
-        let hole_u = if hole < 0 { ram_size } else { (hole as usize).min(ram_size) };
+        let hole_u = if hole < 0 {
+            ram_size
+        } else {
+            (hole as usize).min(ram_size)
+        };
         if hole_u <= data_u {
             break;
         }
@@ -268,7 +277,11 @@ fn dirty_runs(bitmap: &[u64], num_chunks: usize) -> Vec<(usize, usize)> {
             break;
         }
         let limit = (num_chunks - base).min(64);
-        let mut w = if limit < 64 { word & ((1u64 << limit) - 1) } else { word };
+        let mut w = if limit < 64 {
+            word & ((1u64 << limit) - 1)
+        } else {
+            word
+        };
         if w == 0 {
             if let Some(s) = run_start.take() {
                 runs.push((s, base));
@@ -305,7 +318,11 @@ fn dirty_runs(bitmap: &[u64], num_chunks: usize) -> Vec<(usize, usize)> {
 
 impl SnapshotIndex {
     pub fn build(file: &File, ram_size: usize, chunk_size: usize, needles: &[String]) -> Self {
-        assert!(chunk_size > 0 && chunk_size <= u16::MAX as usize && ram_size % chunk_size == 0);
+        assert!(
+            chunk_size > 0
+                && chunk_size <= u16::MAX as usize
+                && ram_size.is_multiple_of(chunk_size)
+        );
         let num_chunks = ram_size / chunk_size;
 
         let mut unique_needles = BTreeSet::new();
@@ -352,7 +369,15 @@ impl SnapshotIndex {
         let mut data_bitmap = vec![0u64; num_chunks.div_ceil(64)];
 
         if patterns.is_empty() {
-            return SnapshotIndex { ram_size, chunk_size, num_chunks, data_bitmap, matcher, patterns, needle_map };
+            return SnapshotIndex {
+                ram_size,
+                chunk_size,
+                num_chunks,
+                data_bitmap,
+                matcher,
+                patterns,
+                needle_map,
+            };
         }
 
         let raw_extents = find_data_extents(file, ram_size, chunk_size);
@@ -384,8 +409,16 @@ impl SnapshotIndex {
         for &(e_start, e_end) in &merged_extents {
             let ext_start_byte = e_start * chunk_size;
             let ext_end_byte = e_end * chunk_size;
-            let pad_left = if e_start > 0 { overlap.min(ext_start_byte) } else { 0 };
-            let pad_right = if e_end < num_chunks { overlap.min(ram_size - ext_end_byte) } else { 0 };
+            let pad_left = if e_start > 0 {
+                overlap.min(ext_start_byte)
+            } else {
+                0
+            };
+            let pad_right = if e_end < num_chunks {
+                overlap.min(ram_size - ext_end_byte)
+            } else {
+                0
+            };
 
             buf.clear();
             buf.resize(pad_left, 0u8);
@@ -412,22 +445,29 @@ impl SnapshotIndex {
                     (buf_start + buf.len()).saturating_sub(overlap)
                 };
 
-                matcher.scan_window(&buf, buf_start, count_start, count_end, ram_size, |pi, pos, pat_len| {
-                    if pos < ext_start_byte {
-                        // Only count left-padding matches that cross from the hole into `e_start`.
-                        if pos + pat_len > ext_start_byte {
-                            let c = pos / chunk_size;
-                            patterns[pi].boundary[c] += 1;
-                        }
-                    } else {
-                        let c = pos / chunk_size;
-                        if pos + pat_len <= (c + 1) * chunk_size {
-                            patterns[pi].interior[c] += 1;
+                matcher.scan_window(
+                    &buf,
+                    buf_start,
+                    count_start,
+                    count_end,
+                    ram_size,
+                    |pi, pos, pat_len| {
+                        if pos < ext_start_byte {
+                            // Only count left-padding matches that cross from the hole into `e_start`.
+                            if pos + pat_len > ext_start_byte {
+                                let c = pos / chunk_size;
+                                patterns[pi].boundary[c] += 1;
+                            }
                         } else {
-                            patterns[pi].boundary[c] += 1;
+                            let c = pos / chunk_size;
+                            if pos + pat_len <= (c + 1) * chunk_size {
+                                patterns[pi].interior[c] += 1;
+                            } else {
+                                patterns[pi].boundary[c] += 1;
+                            }
                         }
-                    }
-                });
+                    },
+                );
 
                 if !is_last {
                     let keep = (buf_start + buf.len()).saturating_sub(count_end);
@@ -457,7 +497,11 @@ impl SnapshotIndex {
                     continue;
                 }
                 let pat_len = matcher.patterns[pi].len();
-                let interior_val = if pat_len <= chunk_size { (chunk_size - pat_len + 1) as u16 } else { 0 };
+                let interior_val = if pat_len <= chunk_size {
+                    (chunk_size - pat_len + 1) as u16
+                } else {
+                    0
+                };
                 for c in 0..num_chunks {
                     if get_bit(&scanned_bitmap, c) {
                         continue;
@@ -488,7 +532,15 @@ impl SnapshotIndex {
             pat.baseline_total = total;
         }
 
-        SnapshotIndex { ram_size, chunk_size, num_chunks, data_bitmap, matcher, patterns, needle_map }
+        SnapshotIndex {
+            ram_size,
+            chunk_size,
+            num_chunks,
+            data_bitmap,
+            matcher,
+            patterns,
+            needle_map,
+        }
     }
 
     pub fn is_data_chunk(&self, chunk: usize) -> bool {
@@ -549,16 +601,34 @@ impl SnapshotIndex {
 
                 let run_start_byte = r_start * self.chunk_size;
                 let run_end_byte = r_end * self.chunk_size;
-                let pad_left = if r_start > 0 { overlap.min(run_start_byte) } else { 0 };
-                let pad_right = if r_end < self.num_chunks { overlap.min(self.ram_size - run_end_byte) } else { 0 };
+                let pad_left = if r_start > 0 {
+                    overlap.min(run_start_byte)
+                } else {
+                    0
+                };
+                let pad_right = if r_end < self.num_chunks {
+                    overlap.min(self.ram_size - run_end_byte)
+                } else {
+                    0
+                };
 
                 let left_is_data = pad_left > 0 && self.is_data_chunk(r_start - 1);
                 let right_is_data = pad_right > 0 && self.is_data_chunk(r_end);
 
                 // 1. Main zero-copy scan over the dirty run (extending into adjacent clean data chunks).
-                let main_start = if left_is_data { run_start_byte - pad_left } else { run_start_byte };
-                let main_end = if right_is_data { run_end_byte + pad_right } else { run_end_byte };
-                let main_slice = unsafe { std::slice::from_raw_parts(ram.add(main_start), main_end - main_start) };
+                let main_start = if left_is_data {
+                    run_start_byte - pad_left
+                } else {
+                    run_start_byte
+                };
+                let main_end = if right_is_data {
+                    run_end_byte + pad_right
+                } else {
+                    run_end_byte
+                };
+                let main_slice = unsafe {
+                    std::slice::from_raw_parts(ram.add(main_start), main_end - main_start)
+                };
                 self.matcher.scan_window(
                     main_slice,
                     main_start,
@@ -577,7 +647,8 @@ impl SnapshotIndex {
                     let right_take = overlap.min(run_end_byte - run_start_byte);
                     scratch.clear();
                     scratch.resize(pad_left, 0u8);
-                    let dirty_head = unsafe { std::slice::from_raw_parts(ram.add(run_start_byte), right_take) };
+                    let dirty_head =
+                        unsafe { std::slice::from_raw_parts(ram.add(run_start_byte), right_take) };
                     scratch.extend_from_slice(dirty_head);
                     let s_start = run_start_byte - pad_left;
                     self.matcher.scan_window(
@@ -598,8 +669,9 @@ impl SnapshotIndex {
                 if pad_right > 0 && !right_is_data {
                     let left_take = overlap.min(run_end_byte - run_start_byte);
                     scratch.clear();
-                    let dirty_tail =
-                        unsafe { std::slice::from_raw_parts(ram.add(run_end_byte - left_take), left_take) };
+                    let dirty_tail = unsafe {
+                        std::slice::from_raw_parts(ram.add(run_end_byte - left_take), left_take)
+                    };
                     scratch.extend_from_slice(dirty_tail);
                     scratch.resize(left_take + pad_right, 0u8);
                     let s_start = run_end_byte - left_take;
@@ -621,8 +693,10 @@ impl SnapshotIndex {
             // General fallback for needles longer than `chunk_size + 1`: expand start by `lookback_chunks`,
             // merge overlapping intervals, and assemble without touching clean zero holes.
             let lookback_chunks = overlap.div_ceil(self.chunk_size);
-            let expanded: Vec<(usize, usize)> =
-                runs.iter().map(|&(s, e)| (s.saturating_sub(lookback_chunks), e)).collect();
+            let expanded: Vec<(usize, usize)> = runs
+                .iter()
+                .map(|&(s, e)| (s.saturating_sub(lookback_chunks), e))
+                .collect();
             let merged = merge_ranges_with_gap(&expanded, 0);
             let mut buf: Vec<u8> = Vec::new();
             for &(m_start, m_end) in &merged {
@@ -650,9 +724,16 @@ impl SnapshotIndex {
                         buf.resize(buf.len() + len, 0u8);
                     }
                 }
-                self.matcher.scan_window(&buf, start_byte, start_byte, end_byte, self.ram_size, |pi, _, _| {
-                    added[pi] += 1;
-                });
+                self.matcher.scan_window(
+                    &buf,
+                    start_byte,
+                    start_byte,
+                    end_byte,
+                    self.ram_size,
+                    |pi, _, _| {
+                        added[pi] += 1;
+                    },
+                );
             }
         }
 
@@ -708,13 +789,28 @@ mod tests {
 
     fn ref_combined(hay: &[u8], needle: &str) -> usize {
         let latin1 = ref_count(hay, needle.as_bytes());
-        let utf16: Vec<u8> = needle.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let utf16: Vec<u8> = needle
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
         latin1 + ref_count(hay, &utf16)
     }
 
-    fn temp_sparse_file(name: &str, size: usize, chunks: &[(usize, &[u8])], chunk_size: usize) -> (std::path::PathBuf, File) {
-        let path = std::env::temp_dir().join(format!("glimpse-memscan-{}-{name}.raw", std::process::id()));
-        let f = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    fn temp_sparse_file(
+        name: &str,
+        size: usize,
+        chunks: &[(usize, &[u8])],
+        chunk_size: usize,
+    ) -> (std::path::PathBuf, File) {
+        let path =
+            std::env::temp_dir().join(format!("glimpse-memscan-{}-{name}.raw", std::process::id()));
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
         f.set_len(size as u64).unwrap();
         for &(c, data) in chunks {
             f.write_all_at(data, (c * chunk_size) as u64).unwrap();
@@ -733,7 +829,10 @@ mod tests {
     #[test]
     fn dirty_runs_extraction() {
         let bm = make_dirty_bitmap(200, &[0, 1, 2, 5, 63, 64, 65, 127, 128, 199]);
-        assert_eq!(dirty_runs(&bm, 200), vec![(0, 3), (5, 6), (63, 66), (127, 129), (199, 200)]);
+        assert_eq!(
+            dirty_runs(&bm, 200),
+            vec![(0, 3), (5, 6), (63, 66), (127, 129), (199, 200)]
+        );
         let all = vec![u64::MAX; 2];
         assert_eq!(dirty_runs(&all, 100), vec![(0, 100)]);
         assert_eq!(dirty_runs(&[0u64; 4], 200), vec![]);
@@ -755,8 +854,12 @@ mod tests {
         // Boundary chunk 2 -> chunk 3 (chunk 3 is a zero hole!): UTF-16LE of "ab" is [b'a', 0, b'b', 0]
         base[3 * chunk_size - 3..3 * chunk_size].copy_from_slice(&[b'a', 0, b'b']);
         // Chunk 5 (after hole 3..5): UTF-16LE "secret"
-        let secret_u16: Vec<u8> = "secret".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        base[5 * chunk_size + 20..5 * chunk_size + 20 + secret_u16.len()].copy_from_slice(&secret_u16);
+        let secret_u16: Vec<u8> = "secret"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        base[5 * chunk_size + 20..5 * chunk_size + 20 + secret_u16.len()]
+            .copy_from_slice(&secret_u16);
         // Chunk 7 -> chunk 8 boundary: "secret" crossing into chunk 8
         base[8 * chunk_size - 3..8 * chunk_size + 3].copy_from_slice(b"secret");
 
@@ -786,7 +889,11 @@ mod tests {
         let empty_bm = make_dirty_bitmap(num_chunks, &[]);
         let got0 = unsafe { idx.count_branch(base.as_ptr(), &empty_bm, &needles) };
         for n in &needles {
-            assert_eq!(got0[n], ref_combined(&base, n), "baseline mismatch for {n:?}");
+            assert_eq!(
+                got0[n],
+                ref_combined(&base, n),
+                "baseline mismatch for {n:?}"
+            );
         }
 
         // 2. Branch mutates several chunks:
@@ -810,7 +917,11 @@ mod tests {
         let dirty_bm = make_dirty_bitmap(num_chunks, &[1, 3, 8, 10]);
         let got1 = unsafe { idx.count_branch(branch.as_ptr(), &dirty_bm, &needles) };
         for n in &needles {
-            assert_eq!(got1[n], ref_combined(&branch, n), "delta mismatch for {n:?}");
+            assert_eq!(
+                got1[n],
+                ref_combined(&branch, n),
+                "delta mismatch for {n:?}"
+            );
         }
 
         let _ = std::fs::remove_file(path);
@@ -859,8 +970,14 @@ mod tests {
     #[test]
     fn untouched_sparse_zero_pages_are_never_faulted() {
         unsafe extern "C" {
-            fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
-            -> *mut std::ffi::c_void;
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut std::ffi::c_void;
             fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
             fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
         }
@@ -870,14 +987,35 @@ mod tests {
         let ram_size = chunk_size * num_chunks;
         let data_chunk = vec![b'4'; chunk_size];
         // Put data only in chunk 2 and chunk 50; leave chunks 10..40 as a big sparse zero hole.
-        let (path, f) = temp_sparse_file("mprotect", ram_size, &[(2, &data_chunk), (50, &data_chunk)], chunk_size);
+        let (path, f) = temp_sparse_file(
+            "mprotect",
+            ram_size,
+            &[(2, &data_chunk), (50, &data_chunk)],
+            chunk_size,
+        );
 
-        assert_eq!(find_data_extents(&f, ram_size, chunk_size), vec![(2, 3), (50, 51)]);
+        assert_eq!(
+            find_data_extents(&f, ram_size, chunk_size),
+            vec![(2, 3), (50, 51)]
+        );
 
-        let needles = vec!["4242424242424242".to_string(), "\0\0".to_string(), "ab".to_string()];
+        let needles = vec![
+            "4242424242424242".to_string(),
+            "\0\0".to_string(),
+            "ab".to_string(),
+        ];
         let idx = SnapshotIndex::build(&f, ram_size, chunk_size, &needles);
 
-        let ptr = unsafe { mmap(std::ptr::null_mut(), ram_size, 0x1 | 0x2, 0x02, f.as_raw_fd(), 0) };
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                ram_size,
+                0x1 | 0x2,
+                0x02,
+                f.as_raw_fd(),
+                0,
+            )
+        };
         assert!(ptr as isize != -1);
 
         // Protect untouched zero-hole chunks 10..40 with PROT_NONE (0): any read/fault triggers SIGSEGV.
@@ -889,10 +1027,12 @@ mod tests {
         // Dirty chunk 9 (immediately before hole 10..40) and chunk 40 (immediately after hole 10..40),
         // including a UTF-16LE "ab" ([b'a', 0, b'b', 0]) crossing from chunk 9 into hole chunk 10!
         unsafe {
-            let s9 = std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(9 * chunk_size), chunk_size);
+            let s9 =
+                std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(9 * chunk_size), chunk_size);
             s9[..16].copy_from_slice(b"4242424242424242");
             s9[chunk_size - 3..chunk_size].copy_from_slice(&[b'a', 0, b'b']);
-            let s40 = std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(40 * chunk_size), chunk_size);
+            let s40 =
+                std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(40 * chunk_size), chunk_size);
             s40[..16].copy_from_slice(b"4242424242424242");
         }
         let dirty_bm = make_dirty_bitmap(num_chunks, &[9, 40]);
@@ -940,7 +1080,15 @@ mod tests {
         let needle_sets: Vec<Vec<String>> = vec![
             vec!["ab".into()],
             vec!["ab".into(), "cd".into(), "ef".into()],
-            vec!["ab".into(), "cd".into(), "ef".into(), "gh".into(), "01".into(), "23".into(), "\0\0".into()],
+            vec![
+                "ab".into(),
+                "cd".into(),
+                "ef".into(),
+                "gh".into(),
+                "01".into(),
+                "23".into(),
+                "\0\0".into(),
+            ],
         ];
 
         for needles in &needle_sets {
@@ -959,7 +1107,11 @@ mod tests {
                 let bm = make_dirty_bitmap(num_chunks, &dirty);
                 let got = unsafe { idx.count_branch(branch.as_ptr(), &bm, needles) };
                 for n in needles {
-                    assert_eq!(got[n], ref_combined(&branch, n), "mismatch for {n:?} in round {round}");
+                    assert_eq!(
+                        got[n],
+                        ref_combined(&branch, n),
+                        "mismatch for {n:?} in round {round}"
+                    );
                 }
             }
         }
@@ -971,15 +1123,28 @@ mod tests {
     #[ignore]
     fn bench_2gib_sparse() {
         unsafe extern "C" {
-            fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
-            -> *mut std::ffi::c_void;
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut std::ffi::c_void;
             fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
         }
         let chunk_size = 16384;
         let ram_size = 2048 << 20; // 2 GiB
         let non_zero_chunks = 47_796usize;
-        let path = std::env::temp_dir().join(format!("glimpse-bench-2gib-{}.raw", std::process::id()));
-        let f = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("glimpse-bench-2gib-{}.raw", std::process::id()));
+        let f = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
         f.set_len(ram_size as u64).unwrap();
 
         // Populate 47,796 non-zero 16 KiB chunks (~747 MiB) with deterministic data.
@@ -989,7 +1154,11 @@ mod tests {
         }
         for k in 0..non_zero_chunks {
             // Spread across the 2 GiB address space in realistic contiguous runs + holes.
-            let c = if k < 40_000 { k } else { 80_000 + (k - 40_000) * 2 };
+            let c = if k < 40_000 {
+                k
+            } else {
+                80_000 + (k - 40_000) * 2
+            };
             f.write_all_at(&block, (c * chunk_size) as u64).unwrap();
         }
 
@@ -1005,16 +1174,31 @@ mod tests {
         let mut delta_times = Vec::new();
         let mut before_ms = 0.0;
         for b in 0..2 {
-            let ptr = unsafe { mmap(std::ptr::null_mut(), ram_size, 0x1 | 0x2, 0x02, f.as_raw_fd(), 0) };
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    ram_size,
+                    0x1 | 0x2,
+                    0x02,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
             assert!(ptr as isize != -1);
             unsafe {
                 for &c in &dirty_chunks {
-                    let s = std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(c * chunk_size), chunk_size);
+                    let s = std::slice::from_raw_parts_mut(
+                        ptr.cast::<u8>().add(c * chunk_size),
+                        chunk_size,
+                    );
                     s[0] = b as u8 + 1;
                 }
                 // Plant one needle in branch 1.
                 if b == 1 {
-                    let s = std::slice::from_raw_parts_mut(ptr.cast::<u8>().add(dirty_chunks[5] * chunk_size), chunk_size);
+                    let s = std::slice::from_raw_parts_mut(
+                        ptr.cast::<u8>().add(dirty_chunks[5] * chunk_size),
+                        chunk_size,
+                    );
                     s[100..116].copy_from_slice(b"4242424242424242");
                 }
             }

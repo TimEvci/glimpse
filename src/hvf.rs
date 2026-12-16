@@ -53,7 +53,11 @@ mod ffi {
         pub fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> hv_return_t;
         pub fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
         pub fn hv_vm_protect(ipa: u64, size: usize, flags: u64) -> hv_return_t;
-        pub fn hv_vcpu_create(vcpu: *mut hv_vcpu_t, exit: *mut *mut hv_vcpu_exit_t, config: *mut c_void) -> hv_return_t;
+        pub fn hv_vcpu_create(
+            vcpu: *mut hv_vcpu_t,
+            exit: *mut *mut hv_vcpu_exit_t,
+            config: *mut c_void,
+        ) -> hv_return_t;
         pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
         pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u64) -> hv_return_t;
         pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: u32, value: u64) -> hv_return_t;
@@ -64,7 +68,11 @@ mod ffi {
         pub fn hv_vcpu_set_vtimer_offset(vcpu: hv_vcpu_t, offset: u64) -> hv_return_t;
         pub fn hv_vcpu_get_vtimer_mask(vcpu: hv_vcpu_t, masked: *mut bool) -> hv_return_t;
         pub fn hv_vcpu_set_vtimer_mask(vcpu: hv_vcpu_t, masked: bool) -> hv_return_t;
-        pub fn hv_vcpu_set_pending_interrupt(vcpu: hv_vcpu_t, kind: u32, pending: bool) -> hv_return_t;
+        pub fn hv_vcpu_set_pending_interrupt(
+            vcpu: hv_vcpu_t,
+            kind: u32,
+            pending: bool,
+        ) -> hv_return_t;
     }
 
     unsafe extern "C" {
@@ -96,17 +104,32 @@ impl Backend for Hvf {
         let freq: u64;
         unsafe {
             ok("hv_vm_create", ffi::hv_vm_create(std::ptr::null_mut()));
-            ok("hv_vcpu_create", ffi::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()));
-            ok("mpidr", ffi::hv_vcpu_set_sys_reg(vcpu, SYS_REG_MPIDR_EL1, 0x8000_0000));
+            ok(
+                "hv_vcpu_create",
+                ffi::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()),
+            );
+            ok(
+                "mpidr",
+                ffi::hv_vcpu_set_sys_reg(vcpu, SYS_REG_MPIDR_EL1, 0x8000_0000),
+            );
             std::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
         }
-        let mut hvf = Hvf { vcpu, exit, offset: 0, freq, pending: None, dirty: None };
+        let mut hvf = Hvf {
+            vcpu,
+            exit,
+            offset: 0,
+            freq,
+            pending: None,
+            dirty: None,
+        };
         hvf.set_guest_counter(0);
         hvf
     }
 
     fn map_ram(&mut self, host: *mut u8, guest: u64, size: usize) {
-        ok("hv_vm_map", unsafe { ffi::hv_vm_map(host as *mut c_void, guest, size, ffi::MEMORY_RWX) });
+        ok("hv_vm_map", unsafe {
+            ffi::hv_vm_map(host as *mut c_void, guest, size, ffi::MEMORY_RWX)
+        });
     }
 
     fn unmap_ram(&mut self, guest: u64, size: usize) {
@@ -115,10 +138,20 @@ impl Backend for Hvf {
     }
 
     fn track_dirty(&mut self, guest: u64, size: usize, chunk_size: usize) {
-        assert!(chunk_size > 0 && size % chunk_size == 0, "invalid dirty tracking geometry");
+        assert!(
+            chunk_size > 0 && size.is_multiple_of(chunk_size),
+            "invalid dirty tracking geometry"
+        );
         let chunks = size / chunk_size;
-        ok("hv_vm_protect", unsafe { ffi::hv_vm_protect(guest, size, ffi::MEMORY_RX) });
-        self.dirty = Some(DirtyTracker { guest, size, chunk_size, bitmap: vec![0u64; chunks.div_ceil(64)] });
+        ok("hv_vm_protect", unsafe {
+            ffi::hv_vm_protect(guest, size, ffi::MEMORY_RX)
+        });
+        self.dirty = Some(DirtyTracker {
+            guest,
+            size,
+            chunk_size,
+            bitmap: vec![0u64; chunks.div_ceil(64)],
+        });
     }
 
     fn take_dirty(&mut self) -> Vec<u64> {
@@ -127,7 +160,9 @@ impl Backend for Hvf {
 
     fn reg(&self, r: u32) -> u64 {
         let mut v = 0;
-        ok("get_reg", unsafe { ffi::hv_vcpu_get_reg(self.vcpu, r, &mut v) });
+        ok("get_reg", unsafe {
+            ffi::hv_vcpu_get_reg(self.vcpu, r, &mut v)
+        });
         v
     }
 
@@ -146,7 +181,9 @@ impl Backend for Hvf {
 
     fn simd(&self, r: u32) -> u128 {
         let mut q = 0u128;
-        ok("get_simd", unsafe { ffi::hv_vcpu_get_simd_fp_reg(self.vcpu, r, &mut q) });
+        ok("get_simd", unsafe {
+            ffi::hv_vcpu_get_simd_fp_reg(self.vcpu, r, &mut q)
+        });
         q
     }
 
@@ -179,17 +216,23 @@ impl Backend for Hvf {
 
     fn set_guest_counter(&mut self, ticks: u64) {
         self.offset = unsafe { ffi::mach_absolute_time() } - ticks;
-        ok("set_vtimer_offset", unsafe { ffi::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset) });
+        ok("set_vtimer_offset", unsafe {
+            ffi::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset)
+        });
     }
 
     fn timer_masked(&self) -> bool {
         let mut masked = false;
-        ok("get_vtimer_mask", unsafe { ffi::hv_vcpu_get_vtimer_mask(self.vcpu, &mut masked) });
+        ok("get_vtimer_mask", unsafe {
+            ffi::hv_vcpu_get_vtimer_mask(self.vcpu, &mut masked)
+        });
         masked
     }
 
     fn set_timer_masked(&mut self, masked: bool) {
-        ok("set_vtimer_mask", unsafe { ffi::hv_vcpu_set_vtimer_mask(self.vcpu, masked) });
+        ok("set_vtimer_mask", unsafe {
+            ffi::hv_vcpu_set_vtimer_mask(self.vcpu, masked)
+        });
     }
 
     fn set_irq(&mut self, level: bool) {
@@ -204,7 +247,11 @@ impl Backend for Hvf {
             ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
             let (reason, syndrome, physical_address) = unsafe {
                 let exit = &*self.exit;
-                (exit.reason, exit.exception.syndrome, exit.exception.physical_address)
+                (
+                    exit.reason,
+                    exit.exception.syndrome,
+                    exit.exception.physical_address,
+                )
             };
             match reason {
                 ffi::EXIT_CANCELED => return Exit::Canceled,
@@ -243,7 +290,11 @@ impl Hvf {
         match (syndrome >> 26) & 0x3f {
             EC_WFX => {
                 self.step();
-                Some(if syndrome & 1 == 0 { Exit::Idle } else { Exit::Canceled })
+                Some(if syndrome & 1 == 0 {
+                    Exit::Idle
+                } else {
+                    Exit::Canceled
+                })
             }
             EC_HVC64 => Some(Exit::Hypercall),
             EC_SYSREG => {
@@ -257,7 +308,11 @@ impl Hvf {
                     crm: (syndrome >> 1) & 0xf,
                 };
                 let write = (!read).then(|| self.source(rt));
-                self.pending = Some(Pending { rt, read, mask: u64::MAX });
+                self.pending = Some(Pending {
+                    rt,
+                    read,
+                    mask: u64::MAX,
+                });
                 Some(Exit::SysReg { reg, write })
             }
             EC_DABT_LOWER => {
@@ -268,16 +323,24 @@ impl Hvf {
                     let chunk = ((addr - dirty.guest) as usize) / dirty.chunk_size;
                     dirty.bitmap[chunk / 64] |= 1u64 << (chunk % 64);
                     let ipa = dirty.guest + (chunk * dirty.chunk_size) as u64;
-                    ok("hv_vm_protect", unsafe { ffi::hv_vm_protect(ipa, dirty.chunk_size, ffi::MEMORY_RWX) });
+                    ok("hv_vm_protect", unsafe {
+                        ffi::hv_vm_protect(ipa, dirty.chunk_size, ffi::MEMORY_RWX)
+                    });
                     return None;
                 }
                 if syndrome & (1 << 24) == 0 {
-                    return Some(Exit::Error(format!("MMIO at 0x{addr:x} without a valid syndrome")));
+                    return Some(Exit::Error(format!(
+                        "MMIO at 0x{addr:x} without a valid syndrome"
+                    )));
                 }
                 let rt = ((syndrome >> 16) & 0x1f) as u32;
                 let read = syndrome & (1 << 6) == 0;
                 let size = 1u64 << ((syndrome >> 22) & 3);
-                let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+                let mask = if size == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (size * 8)) - 1
+                };
                 let write = (!read).then(|| self.source(rt) & mask);
                 self.pending = Some(Pending { rt, read, mask });
                 Some(Exit::Mmio { addr, size, write })

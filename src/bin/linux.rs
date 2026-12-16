@@ -1,24 +1,24 @@
 use std::alloc::{Layout, alloc_zeroed};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-#[path = "../gic.rs"]
-mod gic;
-#[path = "../sysregs.rs"]
-mod sysregs;
-#[path = "../json.rs"]
-mod json;
-#[path = "../sha256.rs"]
-mod sha256;
 #[path = "../case.rs"]
 mod case;
+#[path = "../gic.rs"]
+mod gic;
+#[path = "../json.rs"]
+mod json;
 #[path = "../memscan.rs"]
 mod memscan;
+#[path = "../sha256.rs"]
+mod sha256;
+#[path = "../sysregs.rs"]
+mod sysregs;
 
 #[path = "../backend.rs"]
 mod backend;
@@ -26,7 +26,10 @@ mod backend;
 #[path = "../hvf.rs"]
 mod hvf;
 
-use backend::{Backend, Exit, SysRegAccess, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0};
+use backend::{
+    Backend, Exit, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0,
+    SysRegAccess,
+};
 
 #[cfg(target_os = "macos")]
 type Platform = hvf::Hvf;
@@ -36,7 +39,14 @@ type Platform = tests::MockBackend;
 mod os {
     use std::ffi::c_void;
     unsafe extern "C" {
-        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> i32;
     }
 }
@@ -62,13 +72,11 @@ const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_PRIVATE: i32 = 0x02;
 const CPSR_EL1H_MASKED: u64 = 0x3c5;
 
-
 const PSCI_VERSION: u64 = 0x8400_0000;
 const PSCI_MIGRATE_INFO_TYPE: u64 = 0x8400_0006;
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 const PSCI_NOT_SUPPORTED: u64 = (-1i64) as u64;
-
 
 #[derive(Default)]
 struct Fdt {
@@ -81,7 +89,7 @@ impl Fdt {
         self.structs.extend_from_slice(&v.to_be_bytes());
     }
     fn pad(&mut self) {
-        while self.structs.len() % 4 != 0 {
+        while !self.structs.len().is_multiple_of(4) {
             self.structs.push(0);
         }
     }
@@ -252,7 +260,9 @@ fn device_tree(bootargs: &str, initrd: (u64, u64), dist: u64, redist: u64, seed:
     f.str("compatible", "arm,armv8-timer");
     f.cells(
         "interrupts",
-        &[PPI, 13, LEVEL_HIGH, PPI, 14, LEVEL_HIGH, PPI, 11, LEVEL_HIGH, PPI, 10, LEVEL_HIGH],
+        &[
+            PPI, 13, LEVEL_HIGH, PPI, 14, LEVEL_HIGH, PPI, 11, LEVEL_HIGH, PPI, 10, LEVEL_HIGH,
+        ],
     );
     f.prop("always-on", &[]);
     f.end();
@@ -337,7 +347,9 @@ impl<B: Backend> Vm<B> {
         self.cpu.set_reg(r, v);
     }
     fn sys_reg(&self, r: u16) -> u64 {
-        self.cpu.sys_reg(r).unwrap_or_else(|| panic!("get_sys_reg 0x{r:x} failed"))
+        self.cpu
+            .sys_reg(r)
+            .unwrap_or_else(|| panic!("get_sys_reg 0x{r:x} failed"))
     }
     fn guest_now(&self) -> u64 {
         self.cpu.guest_counter()
@@ -365,7 +377,9 @@ impl<B: Backend> Vm<B> {
                 self.set_guest_now(deadline);
             }
             Clock::Real => {
-                std::thread::sleep(Duration::from_nanos(((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64));
+                std::thread::sleep(Duration::from_nanos(
+                    ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
+                ));
             }
         }
     }
@@ -376,7 +390,10 @@ impl<B: Backend> Vm<B> {
         }
         let b = value as u8;
         if b == b'\n' {
-            if let Some(rest) = String::from_utf8_lossy(&self.line).split("glimpse-init: ").nth(1) {
+            if let Some(rest) = String::from_utf8_lossy(&self.line)
+                .split("glimpse-init: ")
+                .nth(1)
+            {
                 self.captured.push(rest.to_string());
             }
             if !self.quiet {
@@ -416,7 +433,11 @@ impl<B: Backend> Vm<B> {
         {
             let t0 = Instant::now();
             self.snapshot(&dir);
-            println!("snapshot: wrote {} in {:.1} ms", dir.display(), t0.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "snapshot: wrote {} in {:.1} ms",
+                dir.display(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
         }
         if self.ready_at.is_none() {
             self.ready_at = Some(self.started.elapsed());
@@ -475,8 +496,14 @@ impl<B: Backend> Vm<B> {
     fn sysreg(&mut self, r: SysRegAccess, write: Option<u64>) -> u64 {
         self.stats.sysreg_traps += 1;
         let read = write.is_none();
-        let SysRegAccess { op0, op1, crn, crm, op2 } = r;
-        let value = match self.gic.sysreg(op0, op1, crn, crm, op2, write) {
+        let SysRegAccess {
+            op0,
+            op1,
+            crn,
+            crm,
+            op2,
+        } = r;
+        match self.gic.sysreg(op0, op1, crn, crm, op2, write) {
             Some((v, eoi)) => {
                 self.stats.gic_traps += 1;
                 if let gic::Eoi::Vtimer = eoi {
@@ -491,8 +518,7 @@ impl<B: Backend> Vm<B> {
                 );
                 0
             }
-        };
-        value
+        }
     }
 
     fn psci(&mut self) -> Option<&'static str> {
@@ -578,14 +604,12 @@ impl<B: Backend> Vm<B> {
     }
 
     fn set_cpu_state(&mut self, v: &[u64]) -> usize {
-        let mut i = 0;
         let mut rejected = 0;
-        for &(_, id) in sysregs::SYS_REGS {
+        for (i, &(_, id)) in sysregs::SYS_REGS.iter().enumerate() {
             let base = REG_CPSR as usize + 1 + 64 + i * 2;
             if v[base] == 1 && !self.cpu.set_sys_reg(id, v[base + 1]) {
                 rejected += 1;
             }
-            i += 1;
         }
         for r in 0..=REG_CPSR {
             self.set_reg(r, v[r as usize]);
@@ -608,9 +632,11 @@ impl<B: Backend> Vm<B> {
         let ram = unsafe { std::slice::from_raw_parts(self.ram, RAM_SIZE) };
         let mut written = 0;
         for (k, chunk) in ram.chunks(CHUNK).enumerate() {
-            let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            let words: &[u64] =
+                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
             if words.iter().any(|&w| w != 0) {
-                mem.write_all_at(chunk, (k * CHUNK) as u64).expect("write mem");
+                mem.write_all_at(chunk, (k * CHUNK) as u64)
+                    .expect("write mem");
                 written += 1;
             }
         }
@@ -623,27 +649,42 @@ impl<B: Backend> Vm<B> {
         world.update(B::ID.as_bytes());
         world.update(&bytes);
         for (k, chunk) in ram.chunks(CHUNK).enumerate() {
-            let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            let words: &[u64] =
+                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
             if words.iter().any(|&w| w != 0) {
-                let h = words.iter().fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29));
+                let h = words
+                    .iter()
+                    .fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| {
+                        (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29)
+                    });
                 world.update(&h.to_le_bytes());
             }
         }
-        std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex())).expect("world.txt");
+        std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex()))
+            .expect("world.txt");
         std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
         std::fs::write(dir.join("backend.txt"), format!("{}\n", B::ID)).expect("backend.txt");
         println!(
             "snapshot: {} of {} memory chunks are non-zero ({} MB)",
             written,
             RAM_SIZE / CHUNK,
-            written * CHUNK >> 20
+            (written * CHUNK) >> 20
         );
     }
 }
 
 fn map_snapshot(dir: &Path) -> *mut u8 {
     let f = std::fs::File::open(dir.join("mem.raw")).expect("open mem.raw");
-    let p = unsafe { os::mmap(std::ptr::null_mut(), RAM_SIZE, PROT_RW, MAP_PRIVATE, f.as_raw_fd(), 0) };
+    let p = unsafe {
+        os::mmap(
+            std::ptr::null_mut(),
+            RAM_SIZE,
+            PROT_RW,
+            MAP_PRIVATE,
+            f.as_raw_fd(),
+            0,
+        )
+    };
     assert!(p as isize != -1, "mmap mem.raw");
     p.cast()
 }
@@ -651,7 +692,12 @@ fn map_snapshot(dir: &Path) -> *mut u8 {
 fn check_backend(dir: &Path) {
     let made_by = std::fs::read_to_string(dir.join("backend.txt")).unwrap_or_default();
     if made_by.trim() != Platform::ID {
-        eprintln!("snapshot {} was made by back end {:?}, this build runs {:?}", dir.display(), made_by.trim(), Platform::ID);
+        eprintln!(
+            "snapshot {} was made by back end {:?}, this build runs {:?}",
+            dir.display(),
+            made_by.trim(),
+            Platform::ID
+        );
         std::process::exit(2);
     }
 }
@@ -659,7 +705,10 @@ fn check_backend(dir: &Path) {
 fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
     check_backend(dir);
     let bytes = std::fs::read(dir.join("state.bin")).expect("state.bin");
-    let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u64> = bytes
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let cpu_len = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2 + 2;
     let gic_len = words[cpu_len] as usize;
     let gic = gic::Gic::load(&words[cpu_len + 1..cpu_len + 1 + gic_len]);
@@ -690,7 +739,9 @@ fn parse_cmd(a: &str) -> (u64, String) {
         "browser" => BROWSER,
         "launch" => LAUNCH,
         "run" => RUN,
-        _ => name.parse().expect("sleep ms, 'browser', 'launch' or 'run[:mutant]'"),
+        _ => name
+            .parse()
+            .expect("sleep ms, 'browser', 'launch' or 'run[:mutant]'"),
     };
     (c, arg.to_string())
 }
@@ -748,9 +799,20 @@ fn boot(args: &[String]) -> ExitCode {
     ram_slice[kernel_at..kernel_at + kernel.len()].copy_from_slice(&kernel);
     let initrd_at = INITRD_OFFSET as usize;
     ram_slice[initrd_at..initrd_at + initrd.len()].copy_from_slice(&initrd);
-    let initrd_range = (RAM_BASE + INITRD_OFFSET, RAM_BASE + INITRD_OFFSET + initrd.len() as u64);
-    let bootargs = format!("earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 printk.devkmsg=on rdinit=/init");
-    let dtb = device_tree(&bootargs, initrd_range, gic::DIST_SIZE, gic::REDIST_SIZE, seed);
+    let initrd_range = (
+        RAM_BASE + INITRD_OFFSET,
+        RAM_BASE + INITRD_OFFSET + initrd.len() as u64,
+    );
+    let bootargs = format!(
+        "earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 printk.devkmsg=on rdinit=/init"
+    );
+    let dtb = device_tree(
+        &bootargs,
+        initrd_range,
+        gic::DIST_SIZE,
+        gic::REDIST_SIZE,
+        seed,
+    );
     let dtb_at = DTB_OFFSET as usize;
     ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
 
@@ -767,7 +829,10 @@ fn boot(args: &[String]) -> ExitCode {
 
     let result = vm.run();
     let host = started.elapsed().as_secs_f64() * 1e3;
-    let ready = vm.ready_at.map(|d| d.as_secs_f64() * 1e3).unwrap_or(f64::NAN);
+    let ready = vm
+        .ready_at
+        .map(|d| d.as_secs_f64() * 1e3)
+        .unwrap_or(f64::NAN);
     print_results(&vm.results);
     let s = &vm.stats;
     println!(
@@ -804,7 +869,8 @@ fn worlds(args: &[String]) -> ExitCode {
     let mut restores = Vec::new();
     let mut totals = Vec::new();
     let mut reference: Option<Vec<(u64, u64)>> = None;
-    let mut seen: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> = Default::default();
+    let mut seen: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> =
+        Default::default();
     for w in 0..n {
         let t0 = Instant::now();
         if w > 0 {
@@ -834,24 +900,46 @@ fn worlds(args: &[String]) -> ExitCode {
             break;
         }
         if vm.results.len() != commands.len() || vm.results.iter().any(|r| r.1 == FAILED) {
-            failures.push(format!("world {w}: {} of {} commands ran", vm.results.len(), commands.len()));
+            failures.push(format!(
+                "world {w}: {} of {} commands ran",
+                vm.results.len(),
+                commands.len()
+            ));
         }
         check(clock, &vm.results, &mut failures);
         for line in &vm.captured {
             let mut parts = line.splitn(3, ' ');
-            let (kind, key, value) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if kind == "browser" && (key == "ready" || key.starts_with("SHOT")) || kind == "chromium:" || kind == "mutant" {
+            let (kind, key, value) = (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+            );
+            if kind == "browser" && (key == "ready" || key.starts_with("SHOT"))
+                || kind == "chromium:"
+                || kind == "mutant"
+            {
                 continue;
             }
-            let key = if key == "DONE" { "DONE".to_string() } else { format!("{kind} {key}") };
-            *seen.entry(key).or_default().entry(value.to_string()).or_default() += 1;
+            let key = if key == "DONE" {
+                "DONE".to_string()
+            } else {
+                format!("{kind} {key}")
+            };
+            *seen
+                .entry(key)
+                .or_default()
+                .entry(value.to_string())
+                .or_default() += 1;
         }
         if reference.is_none() {
             reference = Some(vm.results.clone());
             print_results(&vm.results);
         }
         restores.push(restore.as_secs_f64() * 1e3);
-        totals.push((vm.ready_at.unwrap_or_default().as_secs_f64() * 1e3, total.as_secs_f64() * 1e3));
+        totals.push((
+            vm.ready_at.unwrap_or_default().as_secs_f64() * 1e3,
+            total.as_secs_f64() * 1e3,
+        ));
     }
     let median = |v: &mut Vec<f64>| {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -880,16 +968,26 @@ fn worlds(args: &[String]) -> ExitCode {
         for key in ["browser VERDICT", "shot end", "shot mid_set"] {
             let Some(v) = seen.get(key) else { continue };
             if v.len() > 1 {
-                failures.push(format!("{key} differs between worlds: {:?}", v.keys().collect::<Vec<_>>()));
+                failures.push(format!(
+                    "{key} differs between worlds: {:?}",
+                    v.keys().collect::<Vec<_>>()
+                ));
             }
             if key == "browser VERDICT" && !v.contains_key("pass") {
-                failures.push(format!("{key} is not pass: {:?}", v.keys().collect::<Vec<_>>()));
+                failures.push(format!(
+                    "{key} is not pass: {:?}",
+                    v.keys().collect::<Vec<_>>()
+                ));
             }
         }
     }
     if let Some((save, path)) = &baseline {
         let keys = ["browser VERDICT", "shot end", "shot mid_set"];
-        let top = |k: &str| seen.get(k).and_then(|v| v.iter().max_by_key(|e| e.1)).map(|e| e.0.clone());
+        let top = |k: &str| {
+            seen.get(k)
+                .and_then(|v| v.iter().max_by_key(|e| e.1))
+                .map(|e| e.0.clone())
+        };
         if *save {
             let text: String = keys
                 .iter()
@@ -898,19 +996,29 @@ fn worlds(args: &[String]) -> ExitCode {
             std::fs::write(path, text).expect("write baseline");
             println!("baseline saved to {}", path.display());
         } else {
-            for line in std::fs::read_to_string(path).expect("read baseline").lines() {
+            for line in std::fs::read_to_string(path)
+                .expect("read baseline")
+                .lines()
+            {
                 let (k, want) = line.split_once('\t').unwrap();
                 match top(k) {
                     Some(got) if got == want => println!("baseline {k}: same"),
-                    Some(got) => failures.push(format!("{k} differs from baseline: {got} instead of {want}")),
+                    Some(got) => failures.push(format!(
+                        "{k} differs from baseline: {got} instead of {want}"
+                    )),
                     None => failures.push(format!("{k} missing (baseline {want})")),
                 }
             }
         }
     }
-    let limit: f64 = std::env::var("GLIMPSE_READY_LIMIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+    let limit: f64 = std::env::var("GLIMPSE_READY_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5.0);
     if max_ready >= limit {
-        failures.push(format!("a world took {max_ready:.3} ms to reach ready (limit {limit} ms)"));
+        failures.push(format!(
+            "a world took {max_ready:.3} ms to reach ready (limit {limit} ms)"
+        ));
     }
     finish(Ok("all worlds done"), failures)
 }
@@ -922,7 +1030,11 @@ fn finish(result: Result<&'static str, String>, failures: Vec<String>) -> ExitCo
             for f in &failures {
                 println!("FAIL: {f}");
             }
-            if failures.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            if failures.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(e) => {
             println!("FAIL: {e}");
@@ -1008,9 +1120,15 @@ fn case_run(args: &[String]) -> ExitCode {
     let case_hash = sha256::hex(parsed.canonical().as_bytes());
     let dir = PathBuf::from(&c.snapshot);
     check_backend(&dir);
-    let world_hash = std::fs::read_to_string(dir.join("world.txt")).unwrap_or_default().trim().to_string();
+    let world_hash = std::fs::read_to_string(dir.join("world.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if world_hash.is_empty() {
-        println!("invalid case {path}: snapshot {} has no world.txt", dir.display());
+        println!(
+            "invalid case {path}: snapshot {} has no world.txt",
+            dir.display()
+        );
         return ExitCode::from(2);
     }
     if let Some(pin) = &c.world_hash
@@ -1024,7 +1142,11 @@ fn case_run(args: &[String]) -> ExitCode {
     if !no_cache && let Ok(prev) = std::fs::read_to_string(&cache) {
         print!("{prev}");
         println!("(cached: {})", cache.display());
-        return if prev.contains("\nverdict pass") { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if prev.contains("\nverdict pass") {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let process_start = Instant::now();
@@ -1045,7 +1167,12 @@ fn case_run(args: &[String]) -> ExitCode {
         None
     } else {
         let f = std::fs::File::open(dir.join("mem.raw")).expect("open mem.raw");
-        Some(memscan::SnapshotIndex::build(&f, RAM_SIZE, CHUNK, &all_needles))
+        Some(memscan::SnapshotIndex::build(
+            &f,
+            RAM_SIZE,
+            CHUNK,
+            &all_needles,
+        ))
     };
 
     let mut branches: Vec<(String, Branch)> = Vec::new();
@@ -1070,14 +1197,23 @@ fn case_run(args: &[String]) -> ExitCode {
             vm.cpu.track_dirty(RAM_BASE, RAM_SIZE, CHUNK);
         }
         let result = vm.run();
-        let dirty = if track_memory { vm.cpu.take_dirty() } else { Vec::new() };
+        let dirty = if track_memory {
+            vm.cpu.take_dirty()
+        } else {
+            Vec::new()
+        };
         let mut b = Branch {
             obs: Default::default(),
             console: Vec::new(),
             errors: Vec::new(),
             exits: vm.stats.exits,
             wakes: vm.stats.jumps,
-            guest_ms: vm.results.iter().filter(|r| r.1 != FAILED).map(|r| r.1 as f64 / 1e6).sum(),
+            guest_ms: vm
+                .results
+                .iter()
+                .filter(|r| r.1 != FAILED)
+                .map(|r| r.1 as f64 / 1e6)
+                .sum(),
             host_ms: t0.elapsed().as_secs_f64() * 1e3,
             memory_hits: Default::default(),
         };
@@ -1085,7 +1221,11 @@ fn case_run(args: &[String]) -> ExitCode {
             b.errors.push(e);
         }
         if vm.results.len() != lines.len() {
-            b.errors.push(format!("{} of {} actions ran", vm.results.len(), lines.len()));
+            b.errors.push(format!(
+                "{} of {} actions ran",
+                vm.results.len(),
+                lines.len()
+            ));
         }
         for (line, r) in lines.iter().zip(&vm.results) {
             if r.1 == FAILED {
@@ -1117,7 +1257,10 @@ fn case_run(args: &[String]) -> ExitCode {
     let mut report = String::new();
     report.push_str(&format!("case {} sha256:{}\n", c.name, case_hash));
     report.push_str(&format!("world {} {}\n", c.snapshot, world_hash));
-    report.push_str(&format!("seed {} (recorded; not yet applied to snapshot worlds)\n", c.seed));
+    report.push_str(&format!(
+        "seed {} (recorded; not yet applied to snapshot worlds)\n",
+        c.seed
+    ));
     for (name, b) in &branches {
         report.push_str(&format!(
             "branch {name}: host {:.1} ms, guest {:.1} ms, exits {}, wakes {}\n",
@@ -1129,16 +1272,28 @@ fn case_run(args: &[String]) -> ExitCode {
     }
     let mut pass = branches.iter().all(|(_, b)| b.errors.is_empty());
     for p in &c.properties {
-        let (ok, line) = p.check(&branches.iter().map(|(n, b)| (n.as_str(), b)).collect::<Vec<_>>());
+        let (ok, line) = p.check(
+            &branches
+                .iter()
+                .map(|(n, b)| (n.as_str(), b))
+                .collect::<Vec<_>>(),
+        );
         pass &= ok;
         report.push_str(&format!("{} {line}\n", if ok { "PASS" } else { "FAIL" }));
     }
     report.push_str(&format!("verdict {}\n", if pass { "pass" } else { "fail" }));
     print!("{report}");
-    println!("ran in {:.1} ms", process_start.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "ran in {:.1} ms",
+        process_start.elapsed().as_secs_f64() * 1e3
+    );
     let _ = std::fs::create_dir_all("target/results");
     let _ = std::fs::write(&cache, &report);
-    if pass { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(test)]
@@ -1147,8 +1302,12 @@ mod tests {
 
     /// Simulated guest event for testing dirty-page tracking and exit-count invariance.
     enum MockStep {
-        /// Guest writes bytes to `addr` (with optional ISV=0 syndrome simulating SIMD/multi-reg store).
-        GuestWrite { addr: u64, bytes: Vec<u8>, isv: bool },
+        /// Guest writes bytes to `addr` (with optional ISV=0 simulating SIMD/multi-reg store).
+        GuestWrite {
+            addr: u64,
+            bytes: Vec<u8>,
+            isv: bool,
+        },
         /// Guest reads `DEV` command register (0x0a00_0000), finishing when `DONE` is returned.
         DevRead,
     }
@@ -1245,14 +1404,17 @@ mod tests {
                     Some(MockStep::GuestWrite { addr, bytes, isv }) => {
                         // Mirror Hvf::decode: check guest RAM range + WnR BEFORE ISV bit,
                         // handle dirty write fault internally without stepping PC or returning an Exit.
-                        let syndrome = (0x24u64 << 26) | ((isv as u64) << 24) | (1u64 << 6);
+                        let fault_bits = (0x24u64 << 26) | ((isv as u64) << 24) | (1u64 << 6);
                         if let Some(bm) = &mut self.dirty_bitmap
-                            && (self.dirty_guest..self.dirty_guest + self.dirty_size as u64).contains(&addr)
-                            && syndrome & (1 << 6) != 0
+                            && (self.dirty_guest..self.dirty_guest + self.dirty_size as u64)
+                                .contains(&addr)
+                            && fault_bits & (1 << 6) != 0
                         {
                             let pc_before = self.pc;
-                            let start_chunk = ((addr - self.dirty_guest) as usize) / self.dirty_chunk;
-                            let end_chunk = ((addr - self.dirty_guest) as usize + bytes.len().saturating_sub(1))
+                            let start_chunk =
+                                ((addr - self.dirty_guest) as usize) / self.dirty_chunk;
+                            let end_chunk = ((addr - self.dirty_guest) as usize
+                                + bytes.len().saturating_sub(1))
                                 / self.dirty_chunk;
                             for c in start_chunk..=end_chunk {
                                 if bm[c / 64] & (1u64 << (c % 64)) == 0 {
@@ -1265,12 +1427,20 @@ mod tests {
                         }
                         let off = (addr - self.ram_guest) as usize;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.host_ram.add(off), bytes.len());
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                self.host_ram.add(off),
+                                bytes.len(),
+                            );
                         }
                         self.pc += 4;
                     }
                     Some(MockStep::DevRead) => {
-                        return Exit::Mmio { addr: DEV, size: 8, write: None };
+                        return Exit::Mmio {
+                            addr: DEV,
+                            size: 8,
+                            write: None,
+                        };
                     }
                     None => return Exit::Canceled,
                 }
@@ -1308,12 +1478,22 @@ mod tests {
             }
             let res = vm.run();
             assert_eq!(res.as_deref(), Ok("journey done"));
-            let dirty = if enable_tracking { vm.cpu.take_dirty() } else { Vec::new() };
-            (vm.stats.exits, vm.cpu.protect_calls, vm.cpu.write_faults, dirty)
+            let dirty = if enable_tracking {
+                vm.cpu.take_dirty()
+            } else {
+                Vec::new()
+            };
+            (
+                vm.stats.exits,
+                vm.cpu.protect_calls,
+                vm.cpu.write_faults,
+                dirty,
+            )
         };
 
         let (exits_plain, protects_plain, faults_plain, _) = run_case(&mut ram_plain, false);
-        let (exits_tracked, protects_tracked, faults_tracked, dirty) = run_case(&mut ram_tracked, true);
+        let (exits_tracked, protects_tracked, faults_tracked, dirty) =
+            run_case(&mut ram_tracked, true);
 
         // No memory needles => zero protect calls, zero write faults.
         assert_eq!(protects_plain, 0);
@@ -1326,9 +1506,19 @@ mod tests {
 
         // Verify exact parity with reference `count` and Property::Absent::check.
         let path = std::env::temp_dir().join(format!("glimpse-vm-test-{}.raw", std::process::id()));
-        let f = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        let f = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
         f.set_len(size as u64).unwrap();
-        let needles = vec!["4242424242424242".to_string(), "secret-token".to_string(), "missing".to_string()];
+        let needles = vec![
+            "4242424242424242".to_string(),
+            "secret-token".to_string(),
+            "missing".to_string(),
+        ];
         let idx = memscan::SnapshotIndex::build(&f, size, CHUNK, &needles);
         let hits = unsafe { idx.count_branch(ram_tracked.as_ptr(), &dirty, &needles) };
         for n in &needles {
@@ -1354,7 +1544,10 @@ mod tests {
         };
         let (ok, msg) = p_fail.check(&[("main", &b)]);
         assert!(!ok);
-        assert!(msg.contains("1 copies in guest memory"), "unexpected message: {msg}");
+        assert!(
+            msg.contains("1 copies in guest memory"),
+            "unexpected message: {msg}"
+        );
 
         let p_pass = case::Property::Absent {
             text: "missing".into(),
