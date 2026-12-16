@@ -11,7 +11,8 @@ const K: [u32; 64] = [
 
 pub struct Sha256 {
     h: [u32; 8],
-    buf: Vec<u8>,
+    buf: [u8; 64],
+    buf_len: usize,
     len: u64,
 }
 
@@ -21,7 +22,8 @@ impl Sha256 {
             h: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
             ],
-            buf: Vec::with_capacity(64),
+            buf: [0u8; 64],
+            buf_len: 0,
             len: 0,
         }
     }
@@ -60,12 +62,14 @@ impl Sha256 {
 
     pub fn update(&mut self, mut data: &[u8]) {
         self.len += data.len() as u64;
-        if !self.buf.is_empty() {
-            let take = (64 - self.buf.len()).min(data.len());
-            self.buf.extend_from_slice(&data[..take]);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
             data = &data[take..];
-            if self.buf.len() == 64 {
-                let b = std::mem::take(&mut self.buf);
+            if self.buf_len == 64 {
+                let b = self.buf;
+                self.buf_len = 0;
                 self.block(&b);
             }
         }
@@ -73,18 +77,20 @@ impl Sha256 {
             self.block(&data[..64]);
             data = &data[64..];
         }
-        self.buf.extend_from_slice(data);
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
 
     pub fn hex(mut self) -> String {
         let bits = self.len * 8;
-        let mut pad = vec![0x80u8];
-        while (self.buf.len() + pad.len()) % 64 != 56 {
-            pad.push(0);
-        }
-        pad.extend_from_slice(&bits.to_be_bytes());
+        let mut pad = [0u8; 72];
+        pad[0] = 0x80;
+        let pad_len = ((55 + 64 - self.buf_len) % 64) + 1;
+        pad[pad_len..pad_len + 8].copy_from_slice(&bits.to_be_bytes());
         let len = self.len;
-        self.update(&pad);
+        self.update(&pad[..pad_len + 8]);
         self.len = len;
         self.h.iter().map(|x| format!("{x:08x}")).collect()
     }
@@ -109,5 +115,38 @@ mod tests {
             s.update(chunk);
         }
         assert_eq!(s.hex(), super::hex(&long));
+    }
+
+    #[test]
+    fn incremental_eight_byte_and_boundary_updates() {
+        // Exercise padding boundaries (55, 56, 63, 64, 65, 128) and 8-byte chunk hash streaming.
+        for &n in &[0usize, 1, 7, 8, 55, 56, 63, 64, 65, 127, 128, 129, 1024] {
+            let data: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8).collect();
+            let expected = super::hex(&data);
+
+            let mut s = super::Sha256::new();
+            s.update(&[]);
+            for chunk in data.chunks(8) {
+                s.update(chunk);
+                s.update(&[]);
+            }
+            assert_eq!(s.hex(), expected, "mismatch for len={n}");
+        }
+
+        // Exact snapshot pattern: backend ID + state bytes + sequence of 8-byte little-endian hashes.
+        let mut all = Vec::new();
+        all.extend_from_slice(b"hvf-arm64");
+        let state: Vec<u8> = (0..137u8).collect();
+        all.extend_from_slice(&state);
+        let mut stream = super::Sha256::new();
+        stream.update(b"hvf-arm64");
+        stream.update(&state);
+        for k in 0u64..1000 {
+            let h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17);
+            let bytes = h.to_le_bytes();
+            all.extend_from_slice(&bytes);
+            stream.update(&bytes);
+        }
+        assert_eq!(stream.hex(), super::hex(&all));
     }
 }
