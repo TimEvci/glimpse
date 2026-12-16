@@ -146,8 +146,17 @@ impl Browser {
         b.wait_console(kmsg, "ready")?;
         let targets = b.call(None, "Target.getTargets", "{}")?;
         let page = targets.split("\"type\":\"page\"").next()?;
-        let target = page.rsplit("\"targetId\":\"").next()?.split('"').next()?.to_string();
-        let attached = b.call(None, "Target.attachToTarget", &format!("{{\"targetId\":\"{target}\",\"flatten\":true}}"))?;
+        let target = page
+            .rsplit("\"targetId\":\"")
+            .next()?
+            .split('"')
+            .next()?
+            .to_string();
+        let attached = b.call(
+            None,
+            "Target.attachToTarget",
+            &format!("{{\"targetId\":\"{target}\",\"flatten\":true}}"),
+        )?;
         b.session = field(&attached, "sessionId")?.to_string();
         let session = b.session.clone();
         for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
@@ -159,13 +168,16 @@ impl Browser {
     fn call(&mut self, session: Option<&str>, method: &str, params: &str) -> Option<String> {
         let id = self.next_id;
         self.next_id += 1;
-        let session = session.map(|s| format!(",\"sessionId\":\"{s}\"")).unwrap_or_default();
+        let session = session
+            .map(|s| format!(",\"sessionId\":\"{s}\""))
+            .unwrap_or_default();
         let msg = format!("{{\"id\":{id}{session},\"method\":\"{method}\",\"params\":{params}}}\0");
         self.cdp_out.write_all(msg.as_bytes()).ok()?;
         let want = format!("\"id\":{id},");
         loop {
             let m = self.cdp_in.recv_timeout(TIMEOUT).ok()?;
-            if m.starts_with(&format!("{{{want}")) || m.contains(&want) && !m.contains("\"method\"") {
+            if m.starts_with(&format!("{{{want}")) || m.contains(&want) && !m.contains("\"method\"")
+            {
                 return Some(m);
             }
         }
@@ -175,7 +187,10 @@ impl Browser {
         let t0 = Instant::now();
         let mut other = 0;
         loop {
-            let line = self.console.recv_timeout(TIMEOUT.saturating_sub(t0.elapsed())).ok()?;
+            let line = self
+                .console
+                .recv_timeout(TIMEOUT.saturating_sub(t0.elapsed()))
+                .ok()?;
             if let Some(rest) = line.split("GLIMPSE ").nth(1) {
                 let msg = rest.split('"').next().unwrap_or(rest);
                 log(kmsg, &format!("browser {msg}"));
@@ -184,10 +199,21 @@ impl Browser {
                 }
                 if let Some(name) = msg.strip_prefix("SHOT ") {
                     let session = self.session.clone();
-                    let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+                    let png = self.call(
+                        Some(&session),
+                        "Page.captureScreenshot",
+                        "{\"format\":\"png\"}",
+                    )?;
                     let data = field(&png, "data")?;
-                    log(kmsg, &format!("shot {name} {:016x}", fnv1a(data.as_bytes())));
-                    self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"resume()\"}")?;
+                    log(
+                        kmsg,
+                        &format!("shot {name} {:016x}", fnv1a(data.as_bytes())),
+                    );
+                    self.call(
+                        Some(&session),
+                        "Runtime.evaluate",
+                        "{\"expression\":\"resume()\"}",
+                    )?;
                 }
             } else if other < 40 && !line.contains("dbus") {
                 other += 1;
@@ -198,7 +224,10 @@ impl Browser {
 
     fn eval(&mut self, expr: &str) -> Option<String> {
         let session = self.session.clone();
-        let params = format!("{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true}}", json_esc(expr));
+        let params = format!(
+            "{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true}}",
+            json_esc(expr)
+        );
         let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
         field(&r, "value").map(str::to_string)
     }
@@ -212,14 +241,29 @@ impl Browser {
     fn console_line(&mut self, kmsg: &mut File, line: &str) -> Option<()> {
         let rest = line.split(":CONSOLE").nth(1)?;
         let text = rest.split_once("] \"").map(|x| x.1).unwrap_or(rest);
-        let text = text.rsplit_once("\", source:").map(|x| x.0).unwrap_or(text).to_string();
+        let text = text
+            .rsplit_once("\", source:")
+            .map(|x| x.0)
+            .unwrap_or(text)
+            .to_string();
         log(kmsg, &format!("console {text}"));
         if let Some(name) = text.strip_prefix("GLIMPSE SHOT ") {
             let session = self.session.clone();
-            let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+            let png = self.call(
+                Some(&session),
+                "Page.captureScreenshot",
+                "{\"format\":\"png\"}",
+            )?;
             let data = field(&png, "data")?;
-            log(kmsg, &format!("obs frame:{name} {:016x}", fnv1a(data.as_bytes())));
-            self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"resume()\"}")?;
+            log(
+                kmsg,
+                &format!("obs frame:{name} {:016x}", fnv1a(data.as_bytes())),
+            );
+            self.call(
+                Some(&session),
+                "Runtime.evaluate",
+                "{\"expression\":\"resume()\"}",
+            )?;
         }
         Some(())
     }
@@ -237,7 +281,10 @@ impl Browser {
     fn locate(&mut self, kmsg: &mut File, kind: &str, rest: &str) -> Option<(f64, f64)> {
         match kind {
             "verify" => {
-                let id: String = rest.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
+                let id: String = rest
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c))
+                    .collect();
                 let v = self.eval(&format!(
                     "(() => {{ const e = document.querySelector('[data-verify=\"{id}\"]'); \
                      if (!e) return 'missing ' + [...document.querySelectorAll('[data-verify]')].map(x => x.dataset.verify).join(' '); \
@@ -254,25 +301,43 @@ impl Browser {
             "role" => {
                 let (role, name) = rest.split_once(' ')?;
                 let session = self.session.clone();
-                let doc = self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"document\"}")?;
+                let doc = self.call(
+                    Some(&session),
+                    "Runtime.evaluate",
+                    "{\"expression\":\"document\"}",
+                )?;
                 let object = field(&doc, "objectId")?.to_string();
                 let q = self.call(
                     Some(&session),
                     "Accessibility.queryAXTree",
-                    &format!("{{\"objectId\":\"{object}\",\"role\":\"{}\",\"accessibleName\":\"{}\"}}", json_esc(role), json_esc(name)),
+                    &format!(
+                        "{{\"objectId\":\"{object}\",\"role\":\"{}\",\"accessibleName\":\"{}\"}}",
+                        json_esc(role),
+                        json_esc(name)
+                    ),
                 )?;
                 let Some(at) = q.find("\"backendDOMNodeId\":") else {
                     log(kmsg, &format!("missing role {role} name {name}"));
                     return None;
                 };
-                let id: String = q[at + 19..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                let bm = self.call(Some(&session), "DOM.getBoxModel", &format!("{{\"backendNodeId\":{id}}}"))?;
+                let id: String = q[at + 19..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let bm = self.call(
+                    Some(&session),
+                    "DOM.getBoxModel",
+                    &format!("{{\"backendNodeId\":{id}}}"),
+                )?;
                 let quad = bm.split("\"content\":[").nth(1)?.split(']').next()?;
                 let v: Vec<f64> = quad.split(',').filter_map(|n| n.parse().ok()).collect();
                 if v.len() < 8 {
                     return None;
                 }
-                Some(((v[0] + v[2] + v[4] + v[6]) / 4.0, (v[1] + v[3] + v[5] + v[7]) / 4.0))
+                Some((
+                    (v[0] + v[2] + v[4] + v[6]) / 4.0,
+                    (v[1] + v[3] + v[5] + v[7]) / 4.0,
+                ))
             }
             _ => None,
         }
@@ -299,7 +364,11 @@ impl Browser {
         let session = self.session.clone();
         match verb {
             "navigate" => {
-                self.call(Some(&session), "Page.navigate", &format!("{{\"url\":\"{}\"}}", json_esc(rest)))?;
+                self.call(
+                    Some(&session),
+                    "Page.navigate",
+                    &format!("{{\"url\":\"{}\"}}", json_esc(rest)),
+                )?;
                 self.wait_event("Page.loadEventFired")
             }
             "advance" => {
@@ -309,7 +378,9 @@ impl Browser {
                     if left.is_zero() {
                         return Some(());
                     }
-                    let Ok(line) = self.console.recv_timeout(left) else { continue };
+                    let Ok(line) = self.console.recv_timeout(left) else {
+                        continue;
+                    };
                     self.console_line(kmsg, &line)?;
                 }
             }
@@ -334,14 +405,24 @@ impl Browser {
                 self.type_into(kmsg, kind, target, text)
             }
             "shot" => {
-                let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+                let png = self.call(
+                    Some(&session),
+                    "Page.captureScreenshot",
+                    "{\"format\":\"png\"}",
+                )?;
                 let data = field(&png, "data")?;
-                log(kmsg, &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())));
+                log(
+                    kmsg,
+                    &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())),
+                );
                 Some(())
             }
             "call" => {
                 let (f, arg) = rest.split_once(' ').unwrap_or((rest, ""));
-                let f: String = f.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let f: String = f
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
                 self.eval(&format!("String(window['{f}']('{}'))", js_esc(arg)))?;
                 Some(())
             }
@@ -356,7 +437,11 @@ impl Browser {
                     }
                     _ => return None,
                 };
-                let key = if what == "textof" { format!("textof:{target}") } else { what.to_string() };
+                let key = if what == "textof" {
+                    format!("textof:{target}")
+                } else {
+                    what.to_string()
+                };
                 log(kmsg, &format!("obs {key} {value}"));
                 Some(())
             }
@@ -368,7 +453,11 @@ impl Browser {
         let (x, y) = self.locate(kmsg, kind, target)?;
         self.click(x, y)?;
         let session = self.session.clone();
-        self.call(Some(&session), "Input.insertText", &format!("{{\"text\":\"{}\"}}", json_esc(text)))?;
+        self.call(
+            Some(&session),
+            "Input.insertText",
+            &format!("{{\"text\":\"{}\"}}", json_esc(text)),
+        )?;
         Some(())
     }
 
@@ -381,7 +470,9 @@ impl Browser {
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 fn read_arg(cmd: *mut u64) -> String {
@@ -425,7 +516,11 @@ fn js_esc(s: &str) -> String {
 
 fn timed(f: impl FnOnce() -> bool) -> u64 {
     let t0 = Instant::now();
-    if f() { t0.elapsed().as_nanos() as u64 } else { FAILED }
+    if f() {
+        t0.elapsed().as_nanos() as u64
+    } else {
+        FAILED
+    }
 }
 
 fn main() {
@@ -441,7 +536,16 @@ fn main() {
         .custom_flags(O_SYNC)
         .open("/dev/mem")
         .expect("open /dev/mem");
-    let dev = unsafe { mmap(std::ptr::null_mut(), 0x1000, PROT_RW, MAP_SHARED, mem.as_raw_fd(), GLIMPSE_DEV) };
+    let dev = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            0x1000,
+            PROT_RW,
+            MAP_SHARED,
+            mem.as_raw_fd(),
+            GLIMPSE_DEV,
+        )
+    };
     assert!(dev as isize != -1, "mmap glimpse device");
     let cmd = dev as *mut u64;
     let result = unsafe { cmd.add(1) };
@@ -454,13 +558,12 @@ fn main() {
         }
         let r = match c {
             BROWSER => timed(|| {
-                let ok = Browser::launch(&mut kmsg, "file:///journey.html#wait").is_some_and(|mut b| {
+                Browser::launch(&mut kmsg, "file:///journey.html#wait").is_some_and(|mut b| {
                     let ok = b.run(&mut kmsg, "").is_some();
                     let _ = b.child.kill();
                     let _ = b.child.wait();
                     ok
-                });
-                ok
+                })
             }),
             LAUNCH => timed(|| {
                 browser = Browser::launch(&mut kmsg, "file:///journey.html#wait");
@@ -469,21 +572,30 @@ fn main() {
             }),
             ACTION => {
                 let line = read_arg(cmd);
-                timed(|| browser.as_mut().is_some_and(|b| {
-                    let ok = b.action(&mut kmsg, &line);
-                    if !ok {
-                        log(&mut kmsg, &format!("error action failed: {line}"));
-                    }
-                    b.drain_console(&mut kmsg);
-                    ok
-                }))
+                timed(|| {
+                    browser.as_mut().is_some_and(|b| {
+                        let ok = b.action(&mut kmsg, &line);
+                        if !ok {
+                            log(&mut kmsg, &format!("error action failed: {line}"));
+                        }
+                        b.drain_console(&mut kmsg);
+                        ok
+                    })
+                })
             }
             RUN => {
-                let mutant: String = read_arg(cmd).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let mutant: String = read_arg(cmd)
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
                 if !mutant.is_empty() {
                     log(&mut kmsg, &format!("mutant {mutant}"));
                 }
-                timed(|| browser.as_mut().is_some_and(|b| b.run(&mut kmsg, &mutant).is_some()))
+                timed(|| {
+                    browser
+                        .as_mut()
+                        .is_some_and(|b| b.run(&mut kmsg, &mutant).is_some())
+                })
             }
             ms => timed(|| {
                 std::thread::sleep(Duration::from_millis(ms));
