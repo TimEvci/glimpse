@@ -285,6 +285,8 @@ mod arm {
         let mut phase = "start";
         let mut armed_at: Option<Instant> = None;
         let mut jumped = false;
+        let mut faulted = 0u64;
+        let mut intr_exits = 0;
         let kicked = std::sync::Arc::new(AtomicU64::new(0));
         let t_start = Instant::now();
         loop {
@@ -310,6 +312,11 @@ mod arm {
                     }
                     jumped = true;
                 }
+                Err(EINTR) if v.exit_reason() == EXIT_INTR && intr_exits < 20 => {
+                    intr_exits += 1;
+                    let level: u64 = v.at(304);
+                    say("timer.kvm_exit_intr", format!("KVM_RUN returned EINTR with KVM_EXIT_INTR, device_irq_level=0x{level:x}, phase {phase}, jumped {jumped}"));
+                }
                 Err(e) => {
                     say("error", format!("KVM_RUN errno {e} in phase {phase} after {:.0} ms", dt.as_secs_f64() * 1e3));
                     return;
@@ -322,11 +329,15 @@ mod arm {
                         0x00 => say("gap3.guest_reads_cntv_cval_el0", format!("0x{data:x} ({})", if data == marker { "equals the value set through KVM_REG_ARM_TIMER_CVAL: uapi name maps to CVAL" } else { "differs from the value set" })),
                         0x08 => say("guest.cntvct", format!("0x{data:x}")),
                         0x10 => say("guest.cntfrq", format!("{data}")),
+                        0x18 if faulted == 1 => {}
+                        0x20 if faulted == 2 => {}
+                        0x28 if faulted == 3 => {}
                         0x18 => say("gap2.icc_sre_el1_read", format!("no trap to guest, value 0x{data:x}")),
                         0x20 => say("gap2.icc_pmr_el1_write", "no trap to guest".into()),
                         0x28 => say("gap2.icc_iar1_el1_read", format!("no trap to guest, value 0x{data:x}")),
                         0x80 => {
                             let step = get(&v, x(9)).unwrap_or(0);
+                            faulted = step;
                             let which = ["?", "icc_sre_el1_read", "icc_pmr_el1_write", "icc_iar1_el1_read"].get(step as usize).copied().unwrap_or("?");
                             say(&format!("gap2.{which}"), format!("guest took an exception, ESR=0x{data:x} EC=0x{:x} (0x0 = UNDEF)", data >> 26));
                         }
