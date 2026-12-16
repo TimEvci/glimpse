@@ -358,17 +358,17 @@ impl Case {
     }
 
     pub fn memory_needles(&self, branch: &str) -> Vec<String> {
-        self.properties
-            .iter()
-            .filter_map(|p| match p {
-                Property::Absent { text, places, branch: b }
-                    if places.iter().any(|p| p == "memory") && b.as_ref().is_none_or(|b| b == branch) =>
-                {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for p in &self.properties {
+            if let Property::Absent { text, places, branch: b } = p
+                && places.iter().any(|p| p == "memory")
+                && b.as_ref().is_none_or(|b| b == branch)
+                && !out.contains(text)
+            {
+                out.push(text.clone());
+            }
+        }
+        out
     }
 }
 
