@@ -1,33 +1,33 @@
 Clock: real (the host sleeps until the deadline; macOS often oversleeps)
    sleep |    guest saw |    wall time
-    1 ms |     1.519 ms |     1.542 ms
-   16 ms |    16.095 ms |    16.106 ms
-  100 ms |   110.026 ms |   110.032 ms
-     1 s |  1001.689 ms |  1001.693 ms
+    1 ms |     1.516 ms |     1.541 ms
+   16 ms |    23.716 ms |    23.721 ms
+  100 ms |   110.052 ms |   110.066 ms
+     1 s |  1010.111 ms |  1010.137 ms
 
 Clock: jump (Glimpse moves the guest clock to the timer deadline)
    sleep |        guest saw |    late by (max) | guest saw spread |  wall (median) | exits
-    1 ms |         1.000 ms |           1.2 µs |    17 ticks/0.7 µs |         1.9 µs |     1
-   16 ms |        16.000 ms |           1.0 µs |    12 ticks/0.5 µs |         1.9 µs |     1
-  100 ms |       100.001 ms |           0.5 µs |     1 ticks/0.0 µs |         1.9 µs |     1
-     1 s |      1000.000 ms |           0.6 µs |     3 ticks/0.1 µs |         1.9 µs |     1
-   1 min |     60000.001 ms |           0.5 µs |     2 ticks/0.1 µs |         1.9 µs |     1
-     1 h |   3600000.001 ms |           0.6 µs |     3 ticks/0.1 µs |         1.9 µs |     1
-     1 d |  86400000.000 ms |           0.5 µs |     1 ticks/0.0 µs |         1.9 µs |     1
+    1 ms |         1.002 ms |           7.5 µs |   130 ticks/5.4 µs |         7.9 µs |     1
+   16 ms |        16.002 ms |           2.3 µs |     5 ticks/0.2 µs |         7.9 µs |     1
+  100 ms |       100.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.8 µs |     1
+     1 s |      1000.002 ms |           2.3 µs |     6 ticks/0.2 µs |         7.8 µs |     1
+   1 min |     60000.002 ms |           2.3 µs |     5 ticks/0.2 µs |         7.8 µs |     1
+     1 h |   3600000.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.8 µs |     1
+     1 d |  86400000.002 ms |           2.4 µs |     8 ticks/0.3 µs |         7.9 µs |     1
 
-Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 6.9 ms. Speedup 8402x.
+Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 15.6 ms. Speedup 3686x.
 
 All clock-jump claims hold.
-snapshot: 5497 of 131072 memory chunks are non-zero (85 MB)
-snapshot: wrote target/snap in 395.0 ms
-  sleep 1 ms, guest saw 1.063 ms
-  sleep 16 ms, guest saw 16.070 ms
+snapshot: 5500 of 131072 memory chunks are non-zero (85 MB)
+snapshot: wrote target/snap in 197.5 ms
+  sleep 1 ms, guest saw 1.062 ms
+  sleep 16 ms, guest saw 16.056 ms
   sleep 16 ms, guest saw 16.056 ms
   sleep 100 ms, guest saw 100.056 ms
   sleep 1000 ms, guest saw 1000.056 ms
-  sleep 60000 ms, guest saw 60000.057 ms
-  sleep 3600000 ms, guest saw 3600000.070 ms
-boot clock=jump ready=909.5 ms total=1020.0 ms exits=82398 jumps=20094 skipped=3662.985 s
+  sleep 60000 ms, guest saw 60000.056 ms
+  sleep 3600000 ms, guest saw 3600000.056 ms
+boot clock=jump ready=499.7 ms total=601.1 ms exits=82288 jumps=20068 skipped=3662.999 s
 stopped: journey done
-worlds n=20 clock=jump process_setup=1.7 ms restore_median=0.531 ms ready_median=0.729 ms ready_max=1.180 ms world_total_median=104.6 ms all=2163.9 ms
+worlds n=20 clock=jump process_setup=1.5 ms restore_median=0.336 ms ready_median=0.522 ms ready_max=0.935 ms world_total_median=106.0 ms all=2124.8 ms
 stopped: all worlds done

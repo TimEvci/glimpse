@@ -177,6 +177,13 @@ impl Browser {
                 if msg.starts_with(prefix) {
                     return Some(());
                 }
+                if let Some(name) = msg.strip_prefix("SHOT ") {
+                    let session = self.session.clone();
+                    let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+                    let data = field(&png, "data")?;
+                    log(kmsg, &format!("shot {name} {:016x}", fnv1a(data.as_bytes())));
+                    self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"resume()\"}")?;
+                }
             } else if other < 40 && !line.contains("dbus") {
                 other += 1;
                 log(kmsg, &format!("chromium: {line}"));
@@ -189,6 +196,10 @@ impl Browser {
         self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"start()\"}")?;
         self.wait_console(kmsg, "DONE")
     }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 fn timed(f: impl FnOnce() -> bool) -> u64 {

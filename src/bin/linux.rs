@@ -350,6 +350,7 @@ struct Vm {
     ready_at: Option<Duration>,
     done: bool,
     quiet: bool,
+    captured: Vec<String>,
     reads: usize,
     snapshot_after: usize,
     trace: std::collections::BTreeMap<&'static str, (u64, f64)>,
@@ -393,6 +394,7 @@ impl Vm {
             ready_at: None,
             done: false,
             quiet: false,
+            captured: Vec::new(),
             reads: 0,
             snapshot_after: 0,
             trace: Default::default(),
@@ -455,6 +457,9 @@ impl Vm {
         }
         let b = value as u8;
         if b == b'\n' {
+            if let Some(rest) = String::from_utf8_lossy(&self.line).split("glimpse-init: ").nth(1) {
+                self.captured.push(rest.to_string());
+            }
             if !self.quiet {
                 let text = String::from_utf8_lossy(&self.line);
                 let host_ms = self.started.elapsed().as_secs_f64() * 1e3;
@@ -868,7 +873,7 @@ fn boot(args: &[String]) -> ExitCode {
     let initrd_at = INITRD_OFFSET as usize;
     ram_slice[initrd_at..initrd_at + initrd.len()].copy_from_slice(&initrd);
     let initrd_range = (RAM_BASE + INITRD_OFFSET, RAM_BASE + INITRD_OFFSET + initrd.len() as u64);
-    let bootargs = format!("earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 rdinit=/init");
+    let bootargs = format!("earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 printk.devkmsg=on rdinit=/init");
     let dtb = device_tree(&bootargs, initrd_range, gic::DIST_SIZE, gic::REDIST_SIZE, seed);
     let dtb_at = DTB_OFFSET as usize;
     ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
@@ -918,6 +923,7 @@ fn worlds(args: &[String]) -> ExitCode {
     let mut restores = Vec::new();
     let mut totals = Vec::new();
     let mut reference: Option<Vec<(u64, u64)>> = None;
+    let mut seen: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> = Default::default();
     for w in 0..n {
         let t0 = Instant::now();
         if w > 0 {
@@ -937,6 +943,7 @@ fn worlds(args: &[String]) -> ExitCode {
         vm.gic = gic::Gic::load(&gic.save());
         vm.commands = commands.clone();
         vm.results.clear();
+        vm.captured.clear();
         vm.done = false;
         vm.started = t0;
         vm.ready_at = None;
@@ -953,6 +960,15 @@ fn worlds(args: &[String]) -> ExitCode {
             failures.push(format!("world {w}: {} of {} commands ran", vm.results.len(), commands.len()));
         }
         check(clock, &vm.results, &mut failures);
+        for line in &vm.captured {
+            let mut parts = line.splitn(3, ' ');
+            let (kind, key, value) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if kind == "browser" && (key == "ready" || key.starts_with("SHOT")) || kind == "chromium:" {
+                continue;
+            }
+            let key = if key == "DONE" { "DONE".to_string() } else { format!("{kind} {key}") };
+            *seen.entry(key).or_default().entry(value.to_string()).or_default() += 1;
+        }
         if reference.is_none() {
             reference = Some(vm.results.clone());
             print_results(&vm.results);
@@ -978,6 +994,20 @@ fn worlds(args: &[String]) -> ExitCode {
         median(&mut total),
         process_start.elapsed().as_secs_f64() * 1e3
     );
+    if !seen.is_empty() {
+        println!("value across worlds                 | distinct | most common (count)");
+        for (key, values) in &seen {
+            let (top, count) = values.iter().max_by_key(|v| v.1).unwrap();
+            println!("{key:<35} | {:>8} | {top} ({count})", values.len());
+        }
+        for key in ["browser VERDICT", "shot end", "shot mid_set"] {
+            match seen.get(key) {
+                Some(v) if v.len() == 1 && (key != "browser VERDICT" || v.contains_key("pass")) => {}
+                Some(v) => failures.push(format!("{key}: {} distinct values {:?}", v.len(), v.keys().collect::<Vec<_>>())),
+                None => {}
+            }
+        }
+    }
     let limit: f64 = std::env::var("GLIMPSE_READY_LIMIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
     if max_ready >= limit {
         failures.push(format!("a world took {max_ready:.3} ms to reach ready (limit {limit} ms)"));

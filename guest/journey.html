@@ -1,42 +1,89 @@
 <!doctype html>
 <style>
+body { margin: 0; background: white; }
 #box { width: 50px; height: 50px; background: red; transition: transform 500ms; }
+#bar { width: 50px; height: 20px; background: blue; margin-top: 60px; }
 .anim { animation: slide 2s linear; }
 @keyframes slide { from { transform: translateX(0); } to { transform: translateX(300px); } }
 </style>
 <div id="box"></div>
+<div id="bar"></div>
 <script>
 let t0 = performance.now();
 const log = (m) => console.log("GLIMPSE " + m);
 const box = document.getElementById("box");
-const since = (s) => (performance.now() - s).toFixed(1);
+const bar = document.getElementById("bar");
+const since = (s) => performance.now() - s;
+const fails = [];
+const expect = (name, ok, detail) => { if (!ok) fails.push(name + "=" + detail); };
+const shot = (name) => new Promise((resolve) => { window.resume = resolve; log("SHOT " + name); });
+
 function animation() {
   const s = performance.now();
-  box.addEventListener("animationend", () => { log("animation_2000 " + since(s)); timers(); }, { once: true });
+  box.addEventListener("animationend", () => {
+    const d = since(s);
+    log("animation_2000 " + d.toFixed(1));
+    expect("animation_2000", d >= 2000 && d < 2100, d.toFixed(1));
+    timers();
+  }, { once: true });
   box.classList.add("anim");
 }
+
 function timers() {
   const s = performance.now();
   let n = 0;
   (function tick() {
-    if (++n <= 10) setTimeout(tick, 100);
-    else { log("timeouts_10x100 " + since(s)); transition(); }
+    if (++n <= 10) return setTimeout(tick, 100);
+    const d = since(s);
+    log("timeouts_10x100 " + d.toFixed(1));
+    expect("timeouts_10x100", d >= 1000 && d < 1050, d.toFixed(1));
+    transition();
   })();
 }
+
 function transition() {
   const s = performance.now();
-  box.addEventListener("transitionend", () => { log("transition_500 " + since(s)); frames(); }, { once: true });
+  let late = false;
+  setTimeout(() => { late = true; }, 600);
+  box.addEventListener("transitionend", async () => {
+    const d = since(s);
+    log("transition_500 " + d.toFixed(1));
+    expect("transition_before_600ms_timer", !late, d.toFixed(1));
+    const t = getComputedStyle(box).transform;
+    expect("scaled_2x", t === "matrix(2, 0, 0, 2, 0, 0)", t);
+    await shot("end");
+    frames();
+  }, { once: true });
   box.addEventListener("click", () => { box.style.transform = "scale(2)"; }, { once: true });
   box.click();
 }
+
 function frames() {
   const s = performance.now();
   let n = 0;
   (function f() {
-    if (++n < 120) requestAnimationFrame(f);
-    else { log("raf_120_frames " + since(s)); log("DONE " + since(t0)); }
+    if (++n < 120) return requestAnimationFrame(f);
+    const d = since(s);
+    log("raf_120_frames " + d.toFixed(1));
+    expect("raf_120_frames", d > 1900 && d < 2100, d.toFixed(1));
+    midShots();
   })();
 }
+
+function midShots() {
+  bar.classList.add("anim");
+  setTimeout(async () => {
+    const a = bar.getAnimations()[0];
+    a.pause();
+    log("mid_time " + a.currentTime.toFixed(3));
+    await shot("mid_raw");
+    a.currentTime = 1000;
+    await shot("mid_set");
+    log("VERDICT " + (fails.length ? "fail " + fails.join(",") : "pass"));
+    log("DONE " + since(t0).toFixed(1));
+  }, 1000);
+}
+
 window.start = () => {
   t0 = performance.now();
   requestAnimationFrame(() => requestAnimationFrame(animation));
