@@ -9,3 +9,5 @@ Kernel: Debian 6.12.117+deb13-arm64 netboot `linux` Image, sha256 `0c57da85c6446
 Browser test: `sh browser.sh`. It builds an Alpine v3.25 root filesystem with `chromium-headless-shell` 159.0.8154.58-r0 in `../downloads/alpine/rootfs` (`rootfs.sh`), boots it, and runs `guest/journey.html` cold and from snapshot worlds.
 
 Cases: `cases/*.json` are test cases as data: world, seed, typed actions, typed properties. `target/release/linux case run <file>` validates (exit 2), runs (exit 0 pass, 1 fail) and caches by case and world hash. `sh cases.sh` proves the valid, failing and passing paths and the mutants.
+
+Back ends: each hypervisor implements `backend::Backend` in its own file, such as `src/hvf.rs`; the VMM in `src/bin/linux.rs` talks only to the trait.

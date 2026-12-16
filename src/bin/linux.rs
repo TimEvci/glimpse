@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::ffi::c_void;
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -19,76 +18,22 @@ mod sha256;
 #[path = "../case.rs"]
 mod case;
 
-#[allow(non_camel_case_types)]
-mod hv {
+#[path = "../backend.rs"]
+mod backend;
+#[cfg(target_os = "macos")]
+#[path = "../hvf.rs"]
+mod hvf;
+
+use backend::{Backend, Exit, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0};
+
+#[cfg(target_os = "macos")]
+type Platform = hvf::Hvf;
+
+mod os {
     use std::ffi::c_void;
-
-    pub type hv_return_t = i32;
-    pub type hv_vcpu_t = u64;
-
-    #[repr(C)]
-    pub struct hv_vcpu_exit_exception_t {
-        pub syndrome: u64,
-        pub virtual_address: u64,
-        pub physical_address: u64,
-    }
-
-    #[repr(C)]
-    pub struct hv_vcpu_exit_t {
-        pub reason: u32,
-        pub exception: hv_vcpu_exit_exception_t,
-    }
-
-    #[repr(C)]
-    pub struct mach_timebase_info {
-        pub numer: u32,
-        pub denom: u32,
-    }
-
-    pub const EXIT_CANCELED: u32 = 0;
-    pub const EXIT_EXCEPTION: u32 = 1;
-    pub const EXIT_VTIMER_ACTIVATED: u32 = 2;
-
-    pub const MEMORY_RWX: u64 = 0b111;
-    pub const INTERRUPT_IRQ: u32 = 0;
-
-    pub const REG_X0: u32 = 0;
-    pub const REG_PC: u32 = 31;
-    pub const REG_CPSR: u32 = 34;
-
-    pub const SYS_REG_MPIDR_EL1: u16 = 0xc005;
-    pub const SYS_REG_CNTV_CTL_EL0: u16 = 0xdf19;
-    pub const SYS_REG_CNTV_CVAL_EL0: u16 = 0xdf1a;
-
-    #[link(name = "Hypervisor", kind = "framework")]
-    unsafe extern "C" {
-        pub fn hv_vm_create(config: *mut c_void) -> hv_return_t;
-        pub fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> hv_return_t;
-        pub fn hv_vcpu_create(
-            vcpu: *mut hv_vcpu_t,
-            exit: *mut *mut hv_vcpu_exit_t,
-            config: *mut c_void,
-        ) -> hv_return_t;
-        pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
-        pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u64) -> hv_return_t;
-        pub fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: u32, value: u64) -> hv_return_t;
-        pub fn hv_vcpu_get_sys_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t;
-        pub fn hv_vcpu_set_sys_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t;
-        pub fn hv_vcpu_set_vtimer_offset(vcpu: hv_vcpu_t, offset: u64) -> hv_return_t;
-        pub fn hv_vcpu_set_vtimer_mask(vcpu: hv_vcpu_t, masked: bool) -> hv_return_t;
-
-        pub fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
-        pub fn hv_vcpu_get_simd_fp_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u128) -> hv_return_t;
-        pub fn hv_vcpu_set_simd_fp_reg();
-        pub fn hv_vcpu_get_vtimer_mask(vcpu: hv_vcpu_t, masked: *mut bool) -> hv_return_t;
-        pub fn hv_vcpu_set_pending_interrupt(vcpu: hv_vcpu_t, kind: u32, pending: bool) -> hv_return_t;
-    }
-
     unsafe extern "C" {
         pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> i32;
-        pub fn mach_absolute_time() -> u64;
-        pub fn mach_timebase_info(info: *mut mach_timebase_info) -> i32;
     }
 }
 
@@ -124,11 +69,6 @@ const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 const PSCI_NOT_SUPPORTED: u64 = (-1i64) as u64;
 
-fn ok(what: &str, r: hv::hv_return_t) {
-    if r != 0 {
-        panic!("{what} failed: 0x{:x}", r as u32);
-    }
-}
 
 #[derive(Default)]
 struct Fdt {
@@ -338,13 +278,10 @@ struct Stats {
     gic_traps: u64,
 }
 
-struct Vm {
-    vcpu: hv::hv_vcpu_t,
-    exit: *mut hv::hv_vcpu_exit_t,
+struct Vm<B: Backend> {
+    cpu: B,
     ram: *mut u8,
-    offset: u64,
     freq: u64,
-    tb: (u64, u64),
     clock: Clock,
     started: Instant,
     line: Vec<u8>,
@@ -364,32 +301,15 @@ struct Vm {
     trace: std::collections::BTreeMap<&'static str, (u64, f64)>,
 }
 
-fn host_freq() -> u64 {
-    let f: u64;
-    unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
-    f
-}
-
-impl Vm {
-    fn new(ram: *mut u8, clock: Clock, started: Instant) -> Vm {
-        let mut vcpu = 0;
-        let mut exit = std::ptr::null_mut();
-        let mut tb = hv::mach_timebase_info { numer: 0, denom: 0 };
-        unsafe {
-            ok("hv_vm_map", hv::hv_vm_map(ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX));
-            ok("hv_vcpu_create", hv::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()));
-            ok("mpidr", hv::hv_vcpu_set_sys_reg(vcpu, hv::SYS_REG_MPIDR_EL1, 0x8000_0000));
-            hv::mach_timebase_info(&mut tb);
-        }
-        let offset = unsafe { hv::mach_absolute_time() };
-        ok("vtimer offset", unsafe { hv::hv_vcpu_set_vtimer_offset(vcpu, offset) });
+impl<B: Backend> Vm<B> {
+    fn new(ram: *mut u8, clock: Clock, started: Instant) -> Vm<B> {
+        let mut cpu = B::new();
+        cpu.map_ram(ram, RAM_BASE, RAM_SIZE);
+        let freq = cpu.counter_freq();
         Vm {
-            vcpu,
-            exit,
+            cpu,
             ram,
-            offset,
-            freq: host_freq(),
-            tb: (tb.numer as u64, tb.denom as u64),
+            freq,
             clock,
             started,
             line: Vec::new(),
@@ -411,28 +331,23 @@ impl Vm {
     }
 
     fn reg(&self, r: u32) -> u64 {
-        let mut v = 0;
-        ok("get_reg", unsafe { hv::hv_vcpu_get_reg(self.vcpu, r, &mut v) });
-        v
+        self.cpu.reg(r)
     }
-    fn set_reg(&self, r: u32, v: u64) {
-        ok("set_reg", unsafe { hv::hv_vcpu_set_reg(self.vcpu, r, v) });
+    fn set_reg(&mut self, r: u32, v: u64) {
+        self.cpu.set_reg(r, v);
     }
     fn sys_reg(&self, r: u16) -> u64 {
-        let mut v = 0;
-        ok("get_sys_reg", unsafe { hv::hv_vcpu_get_sys_reg(self.vcpu, r, &mut v) });
-        v
+        self.cpu.sys_reg(r).unwrap_or_else(|| panic!("get_sys_reg 0x{r:x} failed"))
     }
-    fn advance_pc(&self) {
-        let pc = self.reg(hv::REG_PC);
-        self.set_reg(hv::REG_PC, pc + 4);
+    fn advance_pc(&mut self) {
+        let pc = self.reg(REG_PC);
+        self.set_reg(REG_PC, pc + 4);
     }
     fn guest_now(&self) -> u64 {
-        unsafe { hv::mach_absolute_time() - self.offset }
+        self.cpu.guest_counter()
     }
     fn set_guest_now(&mut self, ticks: u64) {
-        self.offset = unsafe { hv::mach_absolute_time() } - ticks;
-        ok("set_vtimer_offset", unsafe { hv::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset) });
+        self.cpu.set_guest_counter(ticks);
     }
 
     fn idle(&mut self) {
@@ -440,9 +355,9 @@ impl Vm {
         if self.gic.irq_line() {
             return;
         }
-        let ctl = self.sys_reg(hv::SYS_REG_CNTV_CTL_EL0);
+        let ctl = self.sys_reg(SYS_REG_CNTV_CTL_EL0);
         let armed = ctl & 0b11 == 0b01;
-        let deadline = self.sys_reg(hv::SYS_REG_CNTV_CVAL_EL0);
+        let deadline = self.sys_reg(SYS_REG_CNTV_CVAL_EL0);
         let now = self.guest_now();
         if !armed || deadline <= now {
             return;
@@ -454,8 +369,7 @@ impl Vm {
                 self.set_guest_now(deadline);
             }
             Clock::Real => {
-                let (n, d) = self.tb;
-                std::thread::sleep(Duration::from_nanos((deadline - now) * n / d));
+                std::thread::sleep(self.cpu.ticks_to_duration(deadline - now));
             }
         }
     }
@@ -543,7 +457,7 @@ impl Vm {
         let size = 1u64 << ((syndrome >> 22) & 3);
         let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
         let value = if write && rt != 31 {
-            Some(self.reg(hv::REG_X0 + rt) & mask)
+            Some(self.reg(REG_X0 + rt) & mask)
         } else if write {
             Some(0)
         } else {
@@ -575,7 +489,7 @@ impl Vm {
             return Err(format!("MMIO at unmapped address 0x{addr:x}"));
         };
         if value.is_none() && rt != 31 {
-            self.set_reg(hv::REG_X0 + rt, result & mask);
+            self.set_reg(REG_X0 + rt, result & mask);
         }
         self.advance_pc();
         Ok(())
@@ -595,13 +509,13 @@ impl Vm {
         } else if rt == 31 {
             Some(0)
         } else {
-            Some(self.reg(hv::REG_X0 + rt))
+            Some(self.reg(REG_X0 + rt))
         };
         let value = match self.gic.sysreg(op0, op1, crn, crm, op2, write) {
             Some((v, eoi)) => {
                 self.stats.gic_traps += 1;
                 if let gic::Eoi::Vtimer = eoi {
-                    ok("vtimer unmask", unsafe { hv::hv_vcpu_set_vtimer_mask(self.vcpu, false) });
+                    self.cpu.set_timer_masked(false);
                 }
                 v
             }
@@ -614,13 +528,13 @@ impl Vm {
             }
         };
         if read && rt != 31 {
-            self.set_reg(hv::REG_X0 + rt, value);
+            self.set_reg(REG_X0 + rt, value);
         }
         self.advance_pc();
     }
 
     fn psci(&mut self) -> Option<&'static str> {
-        let f = self.reg(hv::REG_X0);
+        let f = self.reg(REG_X0);
         let ret = match f {
             PSCI_VERSION => 0x0001_0000,
             PSCI_MIGRATE_INFO_TYPE => 2,
@@ -628,43 +542,41 @@ impl Vm {
             PSCI_SYSTEM_RESET => return Some("reset"),
             _ => PSCI_NOT_SUPPORTED,
         };
-        self.set_reg(hv::REG_X0, ret);
+        self.set_reg(REG_X0, ret);
         None
     }
 
     fn run(&mut self) -> Result<&'static str, String> {
         loop {
             let line = self.gic.irq_line();
-            ok("set_pending_interrupt", unsafe {
-                hv::hv_vcpu_set_pending_interrupt(self.vcpu, hv::INTERRUPT_IRQ, line)
-            });
+            self.cpu.set_irq(line);
             let t_run = Instant::now();
-            ok("hv_vcpu_run", unsafe { hv::hv_vcpu_run(self.vcpu) });
+            let exit = self.cpu.run();
             let dt = t_run.elapsed().as_secs_f64() * 1e3;
             self.stats.exits += 1;
-            let exit = unsafe { &*self.exit };
             if self.ready_at.is_none() {
-                let kind = match (exit.reason, (exit.exception.syndrome >> 26) & 0x3f) {
-                    (hv::EXIT_VTIMER_ACTIVATED, _) => "vtimer",
-                    (_, EC_WFX) => "wfx",
-                    (_, EC_SYSREG) => "sysreg",
-                    (_, EC_DABT_LOWER) => "mmio",
-                    (_, EC_HVC64) => "hvc",
+                let kind = match &exit {
+                    Exit::TimerFired => "vtimer",
+                    Exit::Exception { syndrome, .. } => match (syndrome >> 26) & 0x3f {
+                        EC_WFX => "wfx",
+                        EC_SYSREG => "sysreg",
+                        EC_DABT_LOWER => "mmio",
+                        EC_HVC64 => "hvc",
+                        _ => "other",
+                    },
                     _ => "other",
                 };
                 let e = self.trace.entry(kind).or_insert((0, 0.0));
                 e.0 += 1;
                 e.1 += dt;
             }
-            match exit.reason {
-                hv::EXIT_CANCELED => {}
-                hv::EXIT_VTIMER_ACTIVATED => {
+            match exit {
+                Exit::Canceled => {}
+                Exit::TimerFired => {
                     self.stats.vtimer_exits += 1;
                     self.gic.raise(gic::VTIMER_INTID);
                 }
-                hv::EXIT_EXCEPTION => {
-                    let syndrome = exit.exception.syndrome;
-                    let addr = exit.exception.physical_address;
+                Exit::Exception { syndrome, ipa: addr } => {
                     match (syndrome >> 26) & 0x3f {
                         EC_WFX => {
                             if syndrome & 1 == 0 {
@@ -687,36 +599,32 @@ impl Vm {
                         ec => {
                             return Err(format!(
                                 "unhandled exception ec=0x{ec:x} syndrome=0x{syndrome:x} pc=0x{:x}",
-                                self.reg(hv::REG_PC)
+                                self.reg(REG_PC)
                             ));
                         }
                     }
                 }
-                r => return Err(format!("unexpected exit reason {r}")),
+                Exit::Other(r) => return Err(format!("unexpected exit reason {r}")),
             }
         }
     }
 
     fn cpu_state(&self) -> Vec<u64> {
         let mut v = Vec::new();
-        for r in 0..=hv::REG_CPSR {
+        for r in 0..=REG_CPSR {
             v.push(self.reg(r));
         }
         for r in 0..32 {
-            let mut q = 0u128;
-            ok("get_simd", unsafe { hv::hv_vcpu_get_simd_fp_reg(self.vcpu, r, &mut q) });
+            let q = self.cpu.simd(r);
             v.push(q as u64);
             v.push((q >> 64) as u64);
         }
         for &(_, id) in sysregs::SYS_REGS {
-            let mut x = 0;
-            let r = unsafe { hv::hv_vcpu_get_sys_reg(self.vcpu, id, &mut x) };
-            v.push(if r == 0 { 1 } else { 0 });
-            v.push(x);
+            let x = self.cpu.sys_reg(id);
+            v.push(x.is_some() as u64);
+            v.push(x.unwrap_or(0));
         }
-        let mut masked = false;
-        ok("get_vtimer_mask", unsafe { hv::hv_vcpu_get_vtimer_mask(self.vcpu, &mut masked) });
-        v.push(masked as u64);
+        v.push(self.cpu.timer_masked() as u64);
         v.push(self.guest_now());
         v
     }
@@ -725,22 +633,22 @@ impl Vm {
         let mut i = 0;
         let mut rejected = 0;
         for &(_, id) in sysregs::SYS_REGS {
-            let base = hv::REG_CPSR as usize + 1 + 64 + i * 2;
-            if v[base] == 1 && unsafe { hv::hv_vcpu_set_sys_reg(self.vcpu, id, v[base + 1]) } != 0 {
+            let base = REG_CPSR as usize + 1 + 64 + i * 2;
+            if v[base] == 1 && !self.cpu.set_sys_reg(id, v[base + 1]) {
                 rejected += 1;
             }
             i += 1;
         }
-        for r in 0..=hv::REG_CPSR {
+        for r in 0..=REG_CPSR {
             self.set_reg(r, v[r as usize]);
         }
         for r in 0..32usize {
-            let base = hv::REG_CPSR as usize + 1 + r * 2;
+            let base = REG_CPSR as usize + 1 + r * 2;
             let q = (v[base] as u128) | ((v[base + 1] as u128) << 64);
-            ok("set_simd", unsafe { set_simd(self.vcpu, r as u32, q) });
+            self.cpu.set_simd(r as u32, q);
         }
-        let tail = hv::REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2;
-        ok("set_vtimer_mask", unsafe { hv::hv_vcpu_set_vtimer_mask(self.vcpu, v[tail] != 0) });
+        let tail = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2;
+        self.cpu.set_timer_masked(v[tail] != 0);
         self.set_guest_now(v[tail + 1]);
         rejected
     }
@@ -764,6 +672,7 @@ impl Vm {
         state.extend(gic);
         let bytes: Vec<u8> = state.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut world = sha256::Sha256::new();
+        world.update(B::ID.as_bytes());
         world.update(&bytes);
         for (k, chunk) in ram.chunks(CHUNK).enumerate() {
             let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
@@ -774,6 +683,7 @@ impl Vm {
         }
         std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex())).expect("world.txt");
         std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
+        std::fs::write(dir.join("backend.txt"), format!("{}\n", B::ID)).expect("backend.txt");
         println!(
             "snapshot: {} of {} memory chunks are non-zero ({} MB)",
             written,
@@ -783,36 +693,22 @@ impl Vm {
     }
 }
 
-unsafe fn set_simd(vcpu: hv::hv_vcpu_t, reg: u32, q: u128) -> hv::hv_return_t {
-    let f = hv::hv_vcpu_set_simd_fp_reg as *const () as usize;
-    let ret: u64;
-    unsafe {
-        std::arch::asm!(
-            "fmov d0, {lo}",
-            "mov v0.d[1], {hi}",
-            "blr {f}",
-            f = in(reg) f,
-            lo = in(reg) q as u64,
-            hi = in(reg) (q >> 64) as u64,
-            inout("x0") vcpu => ret,
-            in("x1") reg as u64,
-            clobber_abi("C"),
-        );
-    }
-    ret as hv::hv_return_t
-}
-
 fn map_snapshot(dir: &Path) -> *mut u8 {
     let f = std::fs::File::open(dir.join("mem.raw")).expect("open mem.raw");
-    let p = unsafe { hv::mmap(std::ptr::null_mut(), RAM_SIZE, PROT_RW, MAP_PRIVATE, f.as_raw_fd(), 0) };
+    let p = unsafe { os::mmap(std::ptr::null_mut(), RAM_SIZE, PROT_RW, MAP_PRIVATE, f.as_raw_fd(), 0) };
     assert!(p as isize != -1, "mmap mem.raw");
     p.cast()
 }
 
 fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
+    let made_by = std::fs::read_to_string(dir.join("backend.txt")).unwrap_or_default();
+    if made_by.trim() != Platform::ID {
+        eprintln!("snapshot {} was made by back end {:?}, this build runs {:?}", dir.display(), made_by.trim(), Platform::ID);
+        std::process::exit(2);
+    }
     let bytes = std::fs::read(dir.join("state.bin")).expect("state.bin");
     let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    let cpu_len = hv::REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2 + 2;
+    let cpu_len = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2 + 2;
     let gic_len = words[cpu_len] as usize;
     let gic = gic::Gic::load(&words[cpu_len + 1..cpu_len + 1 + gic_len]);
     (words[..cpu_len].to_vec(), gic)
@@ -893,7 +789,6 @@ fn boot(args: &[String]) -> ExitCode {
     let seed = 4417;
 
     let started = Instant::now();
-    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
     let ram = unsafe { alloc_zeroed(Layout::from_size_align(RAM_SIZE, CHUNK).unwrap()) };
     let ram_slice = unsafe { std::slice::from_raw_parts_mut(ram, RAM_SIZE) };
     let text_offset = u64::from_le_bytes(kernel[8..16].try_into().unwrap());
@@ -907,16 +802,16 @@ fn boot(args: &[String]) -> ExitCode {
     let dtb_at = DTB_OFFSET as usize;
     ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
 
-    let mut vm = Vm::new(ram, clock, started);
+    let mut vm = Vm::<Platform>::new(ram, clock, started);
     vm.commands = commands;
     vm.snapshot_to = snapshot_to;
     vm.snapshot_after = snapshot_after;
-    vm.set_reg(hv::REG_X0, RAM_BASE + DTB_OFFSET);
+    vm.set_reg(REG_X0, RAM_BASE + DTB_OFFSET);
     vm.set_reg(1, 0);
     vm.set_reg(2, 0);
     vm.set_reg(3, 0);
-    vm.set_reg(hv::REG_PC, RAM_BASE + text_offset);
-    vm.set_reg(hv::REG_CPSR, CPSR_EL1H_MASKED);
+    vm.set_reg(REG_PC, RAM_BASE + text_offset);
+    vm.set_reg(REG_CPSR, CPSR_EL1H_MASKED);
 
     let result = vm.run();
     let host = started.elapsed().as_secs_f64() * 1e3;
@@ -948,9 +843,8 @@ fn worlds(args: &[String]) -> ExitCode {
     let commands: VecDeque<(u64, String)> = rest.iter().map(|a| parse_cmd(a)).collect();
 
     let process_start = Instant::now();
-    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
     let (cpu, gic) = read_state(&dir);
-    let mut vm = Vm::new(map_snapshot(&dir), clock, process_start);
+    let mut vm = Vm::<Platform>::new(map_snapshot(&dir), clock, process_start);
     vm.quiet = true;
     let first_setup = process_start.elapsed();
 
@@ -962,14 +856,10 @@ fn worlds(args: &[String]) -> ExitCode {
     for w in 0..n {
         let t0 = Instant::now();
         if w > 0 {
-            unsafe {
-                ok("hv_vm_unmap", hv::hv_vm_unmap(RAM_BASE, RAM_SIZE));
-                hv::munmap(vm.ram.cast(), RAM_SIZE);
-            }
+            vm.cpu.unmap_ram(RAM_BASE, RAM_SIZE);
+            unsafe { os::munmap(vm.ram.cast(), RAM_SIZE) };
             vm.ram = map_snapshot(&dir);
-            ok("hv_vm_map", unsafe {
-                hv::hv_vm_map(vm.ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX)
-            });
+            vm.cpu.map_ram(vm.ram, RAM_BASE, RAM_SIZE);
         }
         let rejected = vm.set_cpu_state(&cpu);
         if w == 0 && rejected > 0 {
@@ -1184,21 +1074,18 @@ fn case_run(args: &[String]) -> ExitCode {
     }
 
     let process_start = Instant::now();
-    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
     let (cpu, gic) = read_state(&dir);
-    let mut vm = Vm::new(map_snapshot(&dir), Clock::Jump, process_start);
+    let mut vm = Vm::<Platform>::new(map_snapshot(&dir), Clock::Jump, process_start);
     vm.quiet = true;
 
     let mut branches: Vec<(String, Branch)> = Vec::new();
     for (i, (name, lines)) in c.branch_lines().into_iter().enumerate() {
         let t0 = Instant::now();
         if i > 0 {
-            unsafe {
-                ok("hv_vm_unmap", hv::hv_vm_unmap(RAM_BASE, RAM_SIZE));
-                hv::munmap(vm.ram.cast(), RAM_SIZE);
-            }
+            vm.cpu.unmap_ram(RAM_BASE, RAM_SIZE);
+            unsafe { os::munmap(vm.ram.cast(), RAM_SIZE) };
             vm.ram = map_snapshot(&dir);
-            ok("hv_vm_map", unsafe { hv::hv_vm_map(vm.ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX) });
+            vm.cpu.map_ram(vm.ram, RAM_BASE, RAM_SIZE);
         }
         vm.set_cpu_state(&cpu);
         vm.gic = gic::Gic::load(&gic.save());
