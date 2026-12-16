@@ -4,6 +4,8 @@ Prototype of a deterministic VMM for fast agent verification of web apps.
 
 Check command: `sh check.sh`. It exits non-zero when a clock-jump or snapshot claim fails.
 
+Pre-commit hook: run `git config core.hooksPath .githooks` to activate `.githooks/pre-commit`. It runs fast, portable static checks—the `src/hvf.rs` boundary grep check on every commit and `cargo fmt --check` when `.rs` files are staged—without macOS `codesign` or VM boot steps. Run `sh check.sh` on macOS for full check parity.
+
 PR CI (`.github/workflows/ci.yml`): runs on every pull request and default-branch push. Matching local commands:
 - Hypervisor.framework boundary check: `if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then exit 1; fi`
 - Root crate (macOS): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --bin linux`
