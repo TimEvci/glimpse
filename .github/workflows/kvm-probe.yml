@@ -4,27 +4,40 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   arm64-native:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Look for /dev/kvm
+        id: kvm
         run: |
           uname -a
-          ls -l /dev/kvm || echo "no /dev/kvm on this runner"
           grep -m1 -i "^Features" /proc/cpuinfo || true
+          if [ -e /dev/kvm ]; then
+            ls -l /dev/kvm
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::/dev/kvm is not available on this runner; skipping kvm-probe execution."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build KVM probe
+        working-directory: probes/kvm
+        run: cargo build --release
       - name: Probe KVM
+        if: steps.kvm.outputs.available == 'true'
+        working-directory: probes/kvm
         run: |
-          [ -e /dev/kvm ] || { echo "probe: kvm: no /dev/kvm on this runner"; exit 0; }
           sudo chmod 666 /dev/kvm
-          cd probes/kvm && cargo build --release
           timeout 120 ./target/release/kvm-probe
 
   arm64-nested-in-qemu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install QEMU
         run: sudo apt-get update -q && sudo apt-get install -y -q qemu-system-arm cpio
       - name: Build probe for arm64
@@ -45,7 +58,7 @@ jobs:
   x86-native:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Probe KVM
         run: |
           ls -l /dev/kvm
@@ -56,14 +69,24 @@ jobs:
   macos-hypervisor:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Look for Hypervisor.framework support
+        id: hv
         run: |
           sysctl -n machdep.cpu.brand_string
-          sysctl kern.hv_support || true
           sw_vers
-      - name: Run the clock-jump toy test
+          hv_support=$(sysctl -n kern.hv_support 2>/dev/null || echo 0)
+          echo "kern.hv_support=$hv_support"
+          if [ "$hv_support" = "1" ]; then
+            echo "hv_support=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Hypervisor.framework is not supported on this runner (kern.hv_support=$hv_support); skipping glimpse-proto execution."
+            echo "hv_support=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and codesign clock-jump toy test
         run: |
           cargo build --release --bin glimpse-proto
           codesign -f -s - --entitlements entitlements.plist target/release/glimpse-proto
-          ./target/release/glimpse-proto || echo "probe: macos: toy test failed with exit $?"
+      - name: Run the clock-jump toy test
+        if: steps.hv.outputs.hv_support == 'true'
+        run: ./target/release/glimpse-proto
