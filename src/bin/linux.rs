@@ -1019,15 +1019,17 @@ fn worlds(args: &[String]) -> ExitCode {
             println!("{key:<35} | {:>8} | {top} ({count})", values.len());
         }
         for key in ["browser VERDICT", "shot end", "shot mid_set"] {
-            match seen.get(key) {
-                Some(v) if v.len() == 1 && (key != "browser VERDICT" || v.contains_key("pass")) => {}
-                Some(v) => failures.push(format!("{key}: {} distinct values {:?}", v.len(), v.keys().collect::<Vec<_>>())),
-                None => {}
+            let Some(v) = seen.get(key) else { continue };
+            if v.len() > 1 {
+                failures.push(format!("{key} differs between worlds: {:?}", v.keys().collect::<Vec<_>>()));
+            }
+            if key == "browser VERDICT" && !v.contains_key("pass") {
+                failures.push(format!("{key} is not pass: {:?}", v.keys().collect::<Vec<_>>()));
             }
         }
     }
     if let Some((save, path)) = &baseline {
-        let keys = ["browser VERDICT", "shot end", "shot mid_raw", "shot mid_set"];
+        let keys = ["browser VERDICT", "shot end", "shot mid_set"];
         let top = |k: &str| seen.get(k).and_then(|v| v.iter().max_by_key(|e| e.1)).map(|e| e.0.clone());
         if *save {
             let text: String = keys

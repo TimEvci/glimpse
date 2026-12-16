@@ -17,7 +17,7 @@ const box = document.getElementById("box");
 const bar = document.getElementById("bar");
 const since = (s) => performance.now() - s;
 const fails = [];
-const expect = (name, ok, detail) => { if (!ok) fails.push(name + "=" + detail); };
+const expect = (name, ok, detail) => { if (!ok) fails.push({ name, detail }); };
 const shot = (name) => new Promise((resolve) => { window.resume = resolve; log("SHOT " + name); });
 
 function animation() {
@@ -87,7 +87,8 @@ function midShots() {
     await shot("mid_raw");
     a.currentTime = 1000;
     await shot("mid_set");
-    log("VERDICT " + (fails.length ? "fail " + fails.join(",") : "pass"));
+    fails.forEach((f) => log("DETAIL " + f.name + " " + f.detail));
+    log("VERDICT " + (fails.length ? "fail " + fails.map((f) => f.name).join(",") : "pass"));
     log("DONE " + since(t0).toFixed(1));
   }, 1000);
 }

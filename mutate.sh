@@ -18,7 +18,12 @@ for m in late_animation slow_timer slow_transition wrong_scale shifted_bar dead_
     echo "SURVIVED: $m"
   else
     killed=$((killed + 1))
-    echo "$out" | grep -E "^FAIL" | sort | uniq -c | sed 's/^ */  /'
+    echo "$out" | grep -E "^FAIL" | sort | uniq -c | sed 's/^ */  /' || true
+    if echo "$out" | grep -qE "^FAIL: browser VERDICT differs between worlds"; then
+      echo "verdict differs between worlds of mutant $m"
+      exit 1
+    fi
+    echo "$out" | grep -E "^browser (VERDICT|DETAIL)" | sed 's/^/  /' || true
   fi
 done
 echo "mutation score: $killed of $total killed"
