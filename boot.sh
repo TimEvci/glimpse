@@ -1,0 +1,11 @@
+set -eu
+cd "$(dirname "$0")"
+TC="$(cd .. && pwd)/.toolchain"
+export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
+KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
+(cd guest-init && "$CARGO_HOME/bin/cargo" build --release --quiet)
+mkdir -p target
+python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
+"$CARGO_HOME/bin/cargo" build --release --quiet --bin linux
+codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+target/release/linux "$KERNEL" target/initrd.cpio "$@"

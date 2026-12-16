@@ -1,20 +1,32 @@
 Clock: real (the host sleeps until the deadline; macOS often oversleeps)
    sleep |    guest saw |    wall time
-    1 ms |     1.519 ms |     1.541 ms
-   16 ms |    18.971 ms |    18.976 ms
-  100 ms |   103.066 ms |   103.080 ms
-     1 s |  1001.735 ms |  1001.743 ms
+    1 ms |     1.511 ms |     1.524 ms
+   16 ms |    24.024 ms |    24.028 ms
+  100 ms |   110.057 ms |   110.071 ms
+     1 s |  1010.056 ms |  1010.072 ms
 
 Clock: jump (Glimpse moves the guest clock to the timer deadline)
    sleep |        guest saw |    late by (max) | guest saw spread |  wall (median) | exits
-    1 ms |         1.000 ms |           0.7 µs |     5 ticks/0.2 µs |         1.9 µs |     1
-   16 ms |        16.000 ms |           0.5 µs |     3 ticks/0.1 µs |         1.9 µs |     1
-  100 ms |       100.001 ms |           0.5 µs |     0 ticks/0.0 µs |         1.9 µs |     1
-     1 s |      1000.000 ms |           0.5 µs |     2 ticks/0.1 µs |         1.9 µs |     1
-   1 min |     60000.001 ms |           0.5 µs |     2 ticks/0.1 µs |         1.9 µs |     1
-     1 h |   3600000.000 ms |           0.5 µs |     1 ticks/0.0 µs |         1.9 µs |     1
-     1 d |  86400000.000 ms |           0.5 µs |     1 ticks/0.0 µs |         1.9 µs |     1
+    1 ms |         1.002 ms |           8.7 µs |   159 ticks/6.6 µs |         7.9 µs |     1
+   16 ms |        16.002 ms |           2.4 µs |     7 ticks/0.3 µs |         7.9 µs |     1
+  100 ms |       100.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.9 µs |     1
+     1 s |      1000.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.9 µs |     1
+   1 min |     60000.002 ms |           2.3 µs |     6 ticks/0.2 µs |         7.9 µs |     1
+     1 h |   3600000.002 ms |           2.2 µs |     3 ticks/0.1 µs |         7.9 µs |     1
+     1 d |  86400000.002 ms |           2.2 µs |     3 ticks/0.1 µs |         7.9 µs |     1
 
-Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 7.2 ms. Speedup 7989x.
+Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 17.0 ms. Speedup 3396x.
 
 All clock-jump claims hold.
+host     164.5 ms | guest       0.110 s | [    0.062510] glimpse-init: ready
+host     200.7 ms | guest       1.111 s | [    1.062689] glimpse-init: sleep 1000 ms, guest saw 1000.056 ms
+host     200.8 ms | guest       1.112 s | [    1.063926] glimpse-init: sleep 1 ms, guest saw 1.056 ms
+host     201.0 ms | guest       1.128 s | [    1.080150] glimpse-init: sleep 16 ms, guest saw 16.056 ms
+host     201.2 ms | guest       1.144 s | [    1.096379] glimpse-init: sleep 16 ms, guest saw 16.056 ms
+host     201.4 ms | guest       1.245 s | [    1.196616] glimpse-init: sleep 100 ms, guest saw 100.056 ms
+host     201.6 ms | guest       2.245 s | [    2.196849] glimpse-init: sleep 1000 ms, guest saw 1000.055 ms
+host     203.5 ms | guest      62.245 s | [   62.197085] glimpse-init: sleep 60000 ms, guest saw 60000.057 ms
+host     300.6 ms | guest    3662.245 s | [ 3662.197321] glimpse-init: sleep 3600000 ms, guest saw 3600000.062 ms
+host     300.9 ms | guest    3662.246 s | [ 3662.197556] glimpse-init: done, guest time in sleeps 3662.135 s
+clock=jump host=0.301 s guest=3662.246 s exits=84249 wfi=20063 jumps=20063 skipped=3661.999 s vtimer_exits=20090 sysreg_traps=40200 gic_traps=40286
+guest stopped: power off

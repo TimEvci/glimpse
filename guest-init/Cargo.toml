@@ -1,0 +1,9 @@
+[package]
+name = "guest-init"
+version = "0.0.0"
+edition = "2024"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true
