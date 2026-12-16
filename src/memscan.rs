@@ -46,7 +46,8 @@ pub fn file_data_extents(fd: RawFd, len: usize) -> io::Result<Vec<Range<usize>>>
     if len == 0 {
         return Ok(Vec::new());
     }
-    let len_i64 = i64::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "len overflow"))?;
+    let len_i64 = i64::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "len overflow"))?;
     let mut extents: Vec<Range<usize>> = Vec::new();
     let mut offset: i64 = 0;
 
@@ -69,7 +70,7 @@ pub fn file_data_extents(fd: RawFd, len: usize) -> io::Result<Vec<Range<usize>>>
         let start = data_start as usize;
         let end = (hole_start as usize).min(len);
         if end <= start {
-            return Err(io::Error::new(io::ErrorKind::Other, "lseek SEEK_HOLE did not advance"));
+            return Err(io::Error::other("lseek SEEK_HOLE did not advance"));
         }
         if let Some(last) = extents.last_mut()
             && last.end >= start
@@ -129,6 +130,7 @@ pub fn resident_ranges(ptr: *const u8, len: usize) -> io::Result<Vec<Range<usize
 }
 
 /// Counts the number of resident pages in `[ptr, ptr + len)` via `mincore`.
+#[allow(dead_code)]
 pub fn resident_page_count(ptr: *const u8, len: usize) -> io::Result<usize> {
     if len == 0 {
         return Ok(0);
@@ -177,20 +179,25 @@ pub fn merge_ranges(a: &[Range<usize>], b: &[Range<usize>], limit: usize) -> Vec
 /// of `snapshot_extents` (from `lseek`) and resident pages (from `mincore`).
 ///
 /// Safely falls back to `[0..len]` if `snapshot_extents` is `None` or if `mincore` fails.
-pub fn active_ranges(ptr: *const u8, len: usize, snapshot_extents: Option<&[Range<usize>]>) -> Vec<Range<usize>> {
+pub fn active_ranges(
+    ptr: *const u8,
+    len: usize,
+    snapshot_extents: Option<&[Range<usize>]>,
+) -> Vec<Range<usize>> {
     if len == 0 {
         return Vec::new();
     }
     let Some(extents) = snapshot_extents else {
-        return vec![0..len];
+        return std::iter::once(0..len).collect();
     };
     match resident_ranges(ptr, len) {
         Ok(resident) => merge_ranges(extents, &resident, len),
-        Err(_) => vec![0..len],
+        Err(_) => std::iter::once(0..len).collect(),
     }
 }
 
 /// Reference scalar byte-by-byte needle counter matching the original `linux.rs` implementation.
+#[allow(dead_code)]
 pub fn count_reference(hay: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() {
         return 0;
@@ -228,7 +235,7 @@ enum Prefilter {
     /// Up to 8 distinct non-zero anchor bytes, scanned via SIMD/SWAR broadcast compare.
     Small([u8; 8], usize),
     /// More than 8 distinct non-zero anchor bytes, scanned via a 256-byte L1 lookup table.
-    Table([u8; 256]),
+    Table(Box<[u8; 256]>),
 }
 
 /// Compiled single-pass multi-pattern matcher for both Latin-1 (UTF-8) and UTF-16LE encodings
@@ -265,7 +272,10 @@ impl MultiMatcher {
                 continue;
             }
             let latin1 = needle.as_bytes().to_vec();
-            let utf16: Vec<u8> = needle.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let utf16: Vec<u8> = needle
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
             for bytes in [latin1, utf16] {
                 if bytes.is_empty() {
                     continue;
@@ -275,17 +285,24 @@ impl MultiMatcher {
                     max_pat_len = max_pat_len.max(bytes.len());
                     max_anchor_off = max_anchor_off.max(anchor_off);
                     let pat_idx = patterns.len();
-                    patterns.push(Pattern { bytes, needle_idx, anchor_off });
+                    patterns.push(Pattern {
+                        bytes,
+                        needle_idx,
+                        anchor_off,
+                    });
                     buckets[anchor_byte as usize].push(pat_idx);
                 } else {
-                    zero_patterns.push(ZeroPattern { len: bytes.len(), needle_idx });
+                    zero_patterns.push(ZeroPattern {
+                        len: bytes.len(),
+                        needle_idx,
+                    });
                 }
             }
         }
 
         let mut distinct = Vec::new();
-        for b in 0..256usize {
-            if !buckets[b].is_empty() {
+        for (b, bucket) in buckets.iter().enumerate() {
+            if !bucket.is_empty() {
                 distinct.push(b as u8);
             }
         }
@@ -303,7 +320,7 @@ impl MultiMatcher {
             for &b in &distinct {
                 table[b as usize] = 1;
             }
-            Prefilter::Table(table)
+            Prefilter::Table(Box::new(table))
         };
 
         Self {
@@ -319,7 +336,12 @@ impl MultiMatcher {
 
     /// Scans guest memory `[ptr, ptr + len)` using the union of `snapshot_extents` and
     /// `mincore` resident pages, without faulting unpopulated sparse zero holes.
-    pub fn scan_memory(
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid for reads of `len` bytes for the duration of the call, and no
+    /// concurrent writes may occur to `[ptr, ptr + len)` while scanning.
+    pub unsafe fn scan_memory(
         &self,
         ptr: *const u8,
         len: usize,
@@ -355,8 +377,15 @@ impl MultiMatcher {
         }
 
         let total_active: usize = ranges.iter().map(|r| r.len()).sum();
-        let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
-        let num_threads = if total_active < 256 * 1024 || max_threads <= 1 { 1 } else { max_threads };
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        let num_threads = if total_active < 256 * 1024 || max_threads <= 1 {
+            1
+        } else {
+            max_threads
+        };
 
         // Build work chunks by splitting large spans so all cores stay balanced even when
         // there is a single large contiguous span (or fallback full-slice scan).
@@ -378,14 +407,22 @@ impl MultiMatcher {
         let track_zeros = !self.zero_patterns.is_empty();
 
         if num_threads == 1 {
-            let mut zero_stats = if track_zeros { Vec::with_capacity(work.len()) } else { Vec::new() };
+            let mut zero_stats = if track_zeros {
+                Vec::with_capacity(work.len())
+            } else {
+                Vec::new()
+            };
             for item in &work {
                 let span = &ram[ranges[item.span_idx].clone()];
                 let rel_lo = item.sub_start - ranges[item.span_idx].start;
                 let rel_hi = item.sub_end - ranges[item.span_idx].start;
                 self.scan_slice_range(span, rel_lo, rel_hi, &mut counts);
                 if track_zeros {
-                    zero_stats.push((item.sub_start, item.sub_end, self.scan_zero_runs(&ram[item.sub_start..item.sub_end])));
+                    zero_stats.push((
+                        item.sub_start,
+                        item.sub_end,
+                        self.scan_zero_runs(&ram[item.sub_start..item.sub_end]),
+                    ));
                 }
             }
             if track_zeros {
@@ -407,12 +444,17 @@ impl MultiMatcher {
                 g_start = g_end;
             }
 
-            let results: Vec<(Vec<usize>, Vec<(usize, usize, ZeroChunkStats)>)> = std::thread::scope(|s| {
+            type WorkerResult = (Vec<usize>, Vec<(usize, usize, ZeroChunkStats)>);
+            let results: Vec<WorkerResult> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(groups.len());
                 for group in groups {
                     handles.push(s.spawn(move || {
                         let mut local_counts = vec![0usize; self.needles.len()];
-                        let mut local_zeros = if track_zeros { Vec::with_capacity(group.len()) } else { Vec::new() };
+                        let mut local_zeros = if track_zeros {
+                            Vec::with_capacity(group.len())
+                        } else {
+                            Vec::new()
+                        };
                         for item in group {
                             let span = &ram[ranges[item.span_idx].clone()];
                             let rel_lo = item.sub_start - ranges[item.span_idx].start;
@@ -432,7 +474,11 @@ impl MultiMatcher {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-            let mut all_zeros = if track_zeros { Vec::with_capacity(work.len()) } else { Vec::new() };
+            let mut all_zeros = if track_zeros {
+                Vec::with_capacity(work.len())
+            } else {
+                Vec::new()
+            };
             for (local_counts, local_zeros) in results {
                 for (dst, src) in counts.iter_mut().zip(local_counts) {
                     *dst += src;
@@ -508,7 +554,10 @@ impl MultiMatcher {
                 if anchor_pos >= pat.anchor_off {
                     let pos = anchor_pos - pat.anchor_off;
                     let plen = pat.bytes.len();
-                    if pos + plen <= buf.len() && accept(pos, plen) && buf[pos..pos + plen] == pat.bytes {
+                    if pos + plen <= buf.len()
+                        && accept(pos, plen)
+                        && buf[pos..pos + plen] == pat.bytes
+                    {
                         counts[pat.needle_idx] += 1;
                     }
                 }
@@ -518,7 +567,13 @@ impl MultiMatcher {
 
     /// Scans `span` for all non-all-zero pattern matches whose starting position `pos`
     /// lies in `[start_lo, start_hi)` and whose entire match lies within `span`.
-    fn scan_slice_range(&self, span: &[u8], start_lo: usize, start_hi: usize, counts: &mut [usize]) {
+    fn scan_slice_range(
+        &self,
+        span: &[u8],
+        start_lo: usize,
+        start_hi: usize,
+        counts: &mut [usize],
+    ) {
         if self.patterns.is_empty() || start_lo >= start_hi {
             return;
         }
@@ -526,7 +581,14 @@ impl MultiMatcher {
         match &self.prefilter {
             Prefilter::None => {}
             Prefilter::Small(bytes, count) => {
-                self.scan_small_prefilter(span, start_lo, start_hi, scan_end, *bytes, *count, counts);
+                self.scan_small_prefilter(
+                    span,
+                    start_lo,
+                    start_hi,
+                    scan_end,
+                    (*bytes, *count),
+                    counts,
+                );
             }
             Prefilter::Table(table) => {
                 self.scan_table_prefilter(span, start_lo, start_hi, scan_end, table, counts);
@@ -535,14 +597,25 @@ impl MultiMatcher {
     }
 
     #[inline]
-    fn verify_anchor(&self, span: &[u8], anchor_pos: usize, start_lo: usize, start_hi: usize, counts: &mut [usize]) {
+    fn verify_anchor(
+        &self,
+        span: &[u8],
+        anchor_pos: usize,
+        start_lo: usize,
+        start_hi: usize,
+        counts: &mut [usize],
+    ) {
         let b = span[anchor_pos];
         for &pat_idx in &self.buckets[b as usize] {
             let pat = &self.patterns[pat_idx];
             if anchor_pos >= pat.anchor_off {
                 let pos = anchor_pos - pat.anchor_off;
                 let plen = pat.bytes.len();
-                if pos >= start_lo && pos < start_hi && pos + plen <= span.len() && span[pos..pos + plen] == pat.bytes {
+                if pos >= start_lo
+                    && pos < start_hi
+                    && pos + plen <= span.len()
+                    && span[pos..pos + plen] == pat.bytes
+                {
                     counts[pat.needle_idx] += 1;
                 }
             }
@@ -555,27 +628,20 @@ impl MultiMatcher {
         start_lo: usize,
         start_hi: usize,
         scan_end: usize,
-        bytes: [u8; 8],
-        count: usize,
+        small: ([u8; 8], usize),
         counts: &mut [usize],
     ) {
         #[cfg(target_arch = "x86_64")]
-        {
-            unsafe {
-                self.scan_small_sse2(span, start_lo, start_hi, scan_end, bytes, count, counts);
-            }
-            return;
+        unsafe {
+            self.scan_small_sse2(span, start_lo, start_hi, scan_end, small, counts);
         }
         #[cfg(target_arch = "aarch64")]
-        {
-            unsafe {
-                self.scan_small_neon(span, start_lo, start_hi, scan_end, bytes, count, counts);
-            }
-            return;
+        unsafe {
+            self.scan_small_neon(span, start_lo, start_hi, scan_end, small, counts);
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            self.scan_small_swar(span, start_lo, start_hi, scan_end, bytes, count, counts);
+            self.scan_small_swar(span, start_lo, start_hi, scan_end, small, counts);
         }
     }
 
@@ -587,8 +653,7 @@ impl MultiMatcher {
         start_lo: usize,
         start_hi: usize,
         scan_end: usize,
-        bytes: [u8; 8],
-        count: usize,
+        (bytes, count): ([u8; 8], usize),
         counts: &mut [usize],
     ) {
         use std::arch::x86_64::*;
@@ -704,8 +769,7 @@ impl MultiMatcher {
         start_lo: usize,
         start_hi: usize,
         scan_end: usize,
-        bytes: [u8; 8],
-        count: usize,
+        (bytes, count): ([u8; 8], usize),
         counts: &mut [usize],
     ) {
         use std::arch::aarch64::*;
@@ -770,8 +834,7 @@ impl MultiMatcher {
         start_lo: usize,
         start_hi: usize,
         scan_end: usize,
-        bytes: [u8; 8],
-        count: usize,
+        (bytes, count): ([u8; 8], usize),
         counts: &mut [usize],
     ) {
         const LO: u64 = 0x0101_0101_0101_0101;
@@ -926,7 +989,12 @@ impl MultiMatcher {
         }
     }
 
-    fn combine_zero_stats(&self, chunks: &[(usize, usize, ZeroChunkStats)], total_len: usize, counts: &mut [usize]) {
+    fn combine_zero_stats(
+        &self,
+        chunks: &[(usize, usize, ZeroChunkStats)],
+        total_len: usize,
+        counts: &mut [usize],
+    ) {
         let mut cur_zero_run = 0usize;
         let mut prev_end = 0usize;
 
@@ -1023,9 +1091,14 @@ mod tests {
     #[test]
     fn empty_and_dedup_needles() {
         let ram = b"hello world hello";
-        let needles = vec!["".to_string(), "hello".to_string(), "hello".to_string(), "".to_string()];
+        let needles = vec![
+            "".to_string(),
+            "hello".to_string(),
+            "hello".to_string(),
+            "".to_string(),
+        ];
         let matcher = MultiMatcher::new(&needles);
-        let got = matcher.scan_ranges(ram, &[0..ram.len()]);
+        let got = matcher.scan_ranges(ram, std::slice::from_ref(&(0..ram.len())));
         assert_eq!(got, reference_combined(ram, &needles));
     }
 
@@ -1039,7 +1112,7 @@ mod tests {
         // Byte 4096 is in the sparse hole [4096..8192) and is 0!
         let needles = vec!["AB".to_string(), "B".to_string()];
         let matcher = MultiMatcher::new(&needles);
-        let got = matcher.scan_ranges(&ram, &[0..4096]);
+        let got = matcher.scan_ranges(&ram, std::slice::from_ref(&(0..4096)));
         assert_eq!(got, reference_combined(&ram, &needles));
         // "AB" appears once as UTF-16LE; "B" appears once as Latin-1 and once as UTF-16LE.
         assert_eq!(got[0].1, 1);
@@ -1053,7 +1126,12 @@ mod tests {
         ram[5000] = 2;
         ram[5003] = 3;
         let ranges = vec![96..112, 4992..5008];
-        let needles = vec!["\0".to_string(), "\0\0".to_string(), "\0\0\0".to_string(), "\0\0\0\0".to_string()];
+        let needles = vec![
+            "\0".to_string(),
+            "\0\0".to_string(),
+            "\0\0\0".to_string(),
+            "\0\0\0\0".to_string(),
+        ];
         let matcher = MultiMatcher::new(&needles);
         let got = matcher.scan_ranges(&ram, &ranges);
         assert_eq!(got, reference_combined(&ram, &needles));
@@ -1066,7 +1144,7 @@ mod tests {
         ram[4097] = b'Y';
         let needles = vec!["\0XY".to_string(), "\0\0XY".to_string()];
         let matcher = MultiMatcher::new(&needles);
-        let got = matcher.scan_ranges(&ram, &[4096..4112]);
+        let got = matcher.scan_ranges(&ram, std::slice::from_ref(&(4096..4112)));
         assert_eq!(got, reference_combined(&ram, &needles));
         assert_eq!(got[0].1, 1);
         assert_eq!(got[1].1, 1);
@@ -1081,7 +1159,7 @@ mod tests {
         let matcher = MultiMatcher::new(&needles);
         let mut counts = vec![0usize; 2];
         if let Prefilter::Small(bytes, count) = matcher.prefilter {
-            matcher.scan_small_swar(&ram, 0, ram.len(), ram.len(), bytes, count, &mut counts);
+            matcher.scan_small_swar(&ram, 0, ram.len(), ram.len(), (bytes, count), &mut counts);
         }
         let expected = reference_combined(&ram, &needles);
         assert_eq!(counts[0], expected[0].1);
@@ -1138,10 +1216,19 @@ mod tests {
             ],
         ];
 
-        let ranges = vec![0..6000, 11000..13000, 19000..21000, 29000..31000, 39000..41000];
+        let ranges = vec![
+            0..6000,
+            11000..13000,
+            19000..21000,
+            29000..31000,
+            39000..41000,
+        ];
         for needles in needle_sets {
             let matcher = MultiMatcher::new(&needles);
-            assert_eq!(matcher.scan_ranges(&ram, &ranges), reference_combined(&ram, &needles));
+            assert_eq!(
+                matcher.scan_ranges(&ram, &ranges),
+                reference_combined(&ram, &needles)
+            );
         }
     }
 
@@ -1166,7 +1253,13 @@ mod tests {
         ram[20000] = 0x7f;
         ram[20002] = 0x7f;
 
-        let ranges = vec![4080..4096, 8192..8200, 12000..12003, 12005..12008, 19990..20010];
+        let ranges = vec![
+            4080..4096,
+            8192..8200,
+            12000..12003,
+            12005..12008,
+            19990..20010,
+        ];
         let needles: Vec<String> = vec![
             "42".into(),
             "2".into(),
@@ -1180,7 +1273,10 @@ mod tests {
         ];
 
         let matcher = MultiMatcher::new(&needles);
-        assert_eq!(matcher.scan_ranges(&ram, &ranges), reference_combined(&ram, &needles));
+        assert_eq!(
+            matcher.scan_ranges(&ram, &ranges),
+            reference_combined(&ram, &needles)
+        );
     }
 
     #[test]
@@ -1210,7 +1306,10 @@ mod tests {
             "\0secret".to_string(),
         ];
         let matcher = MultiMatcher::new(&needles);
-        assert_eq!(matcher.scan_ranges(&ram, &[0..size]), reference_combined(&ram, &needles));
+        assert_eq!(
+            matcher.scan_ranges(&ram, std::slice::from_ref(&(0..size))),
+            reference_combined(&ram, &needles)
+        );
 
         let many_needles: Vec<String> = vec![
             needle_a.into(),
@@ -1222,7 +1321,10 @@ mod tests {
             "echo".into(),
         ];
         let many_matcher = MultiMatcher::new(&many_needles);
-        assert_eq!(many_matcher.scan_ranges(&ram, &[0..size]), reference_combined(&ram, &many_needles));
+        assert_eq!(
+            many_matcher.scan_ranges(&ram, std::slice::from_ref(&(0..size))),
+            reference_combined(&ram, &many_needles)
+        );
     }
 
     mod mmap_helpers {
@@ -1235,7 +1337,14 @@ mod tests {
         const MAP_PRIVATE: i32 = 0x02;
 
         unsafe extern "C" {
-            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut c_void;
             fn munmap(addr: *mut c_void, len: usize) -> i32;
         }
 
@@ -1246,8 +1355,21 @@ mod tests {
 
         impl MmapGuard {
             pub fn map_private(file: &File, len: usize) -> Self {
-                let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE, file.as_raw_fd(), 0) };
-                assert!(p as isize != -1, "mmap failed: {}", std::io::Error::last_os_error());
+                let p = unsafe {
+                    mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        PROT_RW,
+                        MAP_PRIVATE,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                assert!(
+                    p as isize != -1,
+                    "mmap failed: {}",
+                    std::io::Error::last_os_error()
+                );
                 Self { ptr: p.cast(), len }
             }
         }
@@ -1271,7 +1393,8 @@ mod tests {
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric())
                     .collect();
-                let path = std::env::temp_dir().join(format!("glimpse-memscan-{tag}-{pid}-{tid}.raw"));
+                let path =
+                    std::env::temp_dir().join(format!("glimpse-memscan-{tag}-{pid}-{tid}.raw"));
                 Self { path }
             }
         }
@@ -1307,13 +1430,15 @@ mod tests {
 
         let mut chunk0 = vec![0u8; CHUNK];
         chunk0[128..128 + secret.len()].copy_from_slice(secret.as_bytes());
-        f.write_all_at(&chunk0, (1 << 20) as u64).expect("write chunk0");
+        f.write_all_at(&chunk0, (1 << 20) as u64)
+            .expect("write chunk0");
 
         // Place UTF-16LE secret so its trailing 0x00 byte crosses into the sparse hole after chunk1.
         let mut chunk1 = vec![0u8; CHUNK];
         let cross_off = CHUNK - (u16_secret.len() - 1);
         chunk1[cross_off..CHUNK].copy_from_slice(&u16_secret[..u16_secret.len() - 1]);
-        f.write_all_at(&chunk1, (16 << 20) as u64).expect("write chunk1");
+        f.write_all_at(&chunk1, (16 << 20) as u64)
+            .expect("write chunk1");
         f.sync_all().expect("sync_all");
 
         let extents = file_data_extents_path(&tmp.path, TOTAL).expect("SEEK_DATA/SEEK_HOLE");
@@ -1330,11 +1455,14 @@ mod tests {
 
         // 1. Before any guest writes: scanning the sparse snapshot must not fault any hole pages.
         let res_before_clean = resident_page_count(map.ptr, TOTAL).expect("mincore before clean");
-        let clean_hits = matcher.scan_memory(map.ptr, TOTAL, Some(&extents));
+        let clean_hits = unsafe { matcher.scan_memory(map.ptr, TOTAL, Some(&extents)) };
         let res_after_clean = resident_page_count(map.ptr, TOTAL).expect("mincore after clean");
         assert_eq!(clean_hits[0].0, secret);
         assert_eq!(clean_hits[0].1, 2); // 1 Latin-1 in chunk0 + 1 UTF-16LE crossing into hole after chunk1
-        let max_extent_pages = extents.iter().map(|r| r.len().div_ceil(ps) + 1).sum::<usize>();
+        let max_extent_pages = extents
+            .iter()
+            .map(|r| r.len().div_ceil(ps) + 1)
+            .sum::<usize>();
         assert!(
             res_after_clean <= res_before_clean + max_extent_pages,
             "scanner faulted sparse hole pages: before={res_before_clean}, after={res_after_clean}, max_extent_pages={max_extent_pages}"
@@ -1347,19 +1475,28 @@ mod tests {
             dst.copy_from_slice(secret.as_bytes());
         }
 
-        let hits = matcher.scan_memory(map.ptr, TOTAL, Some(&extents));
+        let hits = unsafe { matcher.scan_memory(map.ptr, TOTAL, Some(&extents)) };
         // 1 (Latin-1 in chunk0) + 1 (UTF-16LE crossing into hole after chunk1) + 1 (guest COW write) = 3.
         assert_eq!(hits[0].0, secret);
         assert_eq!(hits[0].1, 3);
-        assert!(hits[1].1 > (TOTAL - 3 * CHUNK), "all-zero needle should count skipped holes");
+        assert!(
+            hits[1].1 > (TOTAL - 3 * CHUNK),
+            "all-zero needle should count skipped holes"
+        );
 
         // Sparse hole regions outside extents and guest write must remain completely unmapped/non-resident.
         assert_eq!(resident_page_count(map.ptr, 1 << 20).unwrap(), 0);
-        assert_eq!(resident_page_count(unsafe { map.ptr.add(2 << 20) }, 14 << 20).unwrap(), 0);
-        assert_eq!(resident_page_count(unsafe { map.ptr.add(48 << 20) }, 16 << 20).unwrap(), 0);
+        assert_eq!(
+            resident_page_count(unsafe { map.ptr.add(2 << 20) }, 14 << 20).unwrap(),
+            0
+        );
+        assert_eq!(
+            resident_page_count(unsafe { map.ptr.add(48 << 20) }, 16 << 20).unwrap(),
+            0
+        );
 
         // Verify fallback path (snapshot_extents = None) returns identical counts.
-        let fallback_hits = matcher.scan_memory(map.ptr, TOTAL, None);
+        let fallback_hits = unsafe { matcher.scan_memory(map.ptr, TOTAL, None) };
         assert_eq!(hits, fallback_hits);
     }
 
@@ -1381,10 +1518,14 @@ mod tests {
         assert!(extents.is_empty());
 
         let map = MmapGuard::map_private(&f, 1 << 20);
-        assert!(resident_ranges(map.ptr, 1 << 20).expect("mincore").is_empty());
+        assert!(
+            resident_ranges(map.ptr, 1 << 20)
+                .expect("mincore")
+                .is_empty()
+        );
 
         let matcher = MultiMatcher::new(&["secret".into(), "\0\0".into()]);
-        let hits = matcher.scan_memory(map.ptr, 1 << 20, Some(&extents));
+        let hits = unsafe { matcher.scan_memory(map.ptr, 1 << 20, Some(&extents)) };
         assert_eq!(hits[0].1, 0);
         // "\0\0" matches Latin-1 [0,0] ((1<<20)-1 times) + UTF-16LE [0,0,0,0] ((1<<20)-3 times).
         assert_eq!(hits[1].1, ((1 << 20) - 1) + ((1 << 20) - 3));
@@ -1465,7 +1606,7 @@ mod tests {
             let res_before = resident_page_count(map.ptr, RAM_SIZE).expect("mincore before");
             let matcher = MultiMatcher::new(&[secret.to_string()]);
             let t0 = Instant::now();
-            let hits = matcher.scan_memory(map.ptr, RAM_SIZE, Some(&extents));
+            let hits = unsafe { matcher.scan_memory(map.ptr, RAM_SIZE, Some(&extents)) };
             after_1_ms = t0.elapsed().as_secs_f64() * 1e3;
             let res_after = resident_page_count(map.ptr, RAM_SIZE).expect("mincore after");
             let max_extent_pages = extents.iter().map(|r| r.len().div_ceil(ps)).sum::<usize>();
@@ -1478,7 +1619,10 @@ mod tests {
                 res_after <= res_before + max_extent_pages + 16,
                 "sparse holes were faulted: before={res_before}, after={res_after}"
             );
-            assert!(res_after < (RAM_SIZE / ps) / 2, "residency should stay well below 50% of 2 GiB");
+            assert!(
+                res_after < (RAM_SIZE / ps) / 2,
+                "residency should stay well below 50% of 2 GiB"
+            );
         }
 
         // 2. AFTER (5 needles): verifies scan time stays nearly constant as needle count grows.
@@ -1494,9 +1638,12 @@ mod tests {
             ];
             let matcher = MultiMatcher::new(&needles);
             let t0 = Instant::now();
-            let hits = matcher.scan_memory(map.ptr, RAM_SIZE, Some(&extents));
+            let hits = unsafe { matcher.scan_memory(map.ptr, RAM_SIZE, Some(&extents)) };
             after_5_ms = t0.elapsed().as_secs_f64() * 1e3;
-            println!("AFTER  (5 needles): {after_5_ms:.1} ms, card_hits={}", hits[0].1);
+            println!(
+                "AFTER  (5 needles): {after_5_ms:.1} ms, card_hits={}",
+                hits[0].1
+            );
             assert_eq!(hits[0].1, after_1_hits);
         }
 
@@ -1521,8 +1668,13 @@ mod tests {
 
         assert_eq!(after_1_hits, baseline_hits);
         let speedup = baseline_ms / after_1_ms;
-        println!("SPEEDUP (1 needle): {speedup:.1}x (baseline {baseline_ms:.1} ms -> {after_1_ms:.1} ms)");
-        println!("SPEEDUP (5 needles vs 5x baseline): {:.1}x", (baseline_ms * 5.0) / after_5_ms);
+        println!(
+            "SPEEDUP (1 needle): {speedup:.1}x (baseline {baseline_ms:.1} ms -> {after_1_ms:.1} ms)"
+        );
+        println!(
+            "SPEEDUP (5 needles vs 5x baseline): {:.1}x",
+            (baseline_ms * 5.0) / after_5_ms
+        );
         assert!(
             speedup >= 20.0,
             "expected at least 20x speedup in release mode, got {speedup:.1}x"

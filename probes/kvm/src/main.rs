@@ -12,7 +12,13 @@ unsafe extern "C" {
     fn signal(sig: i32, h: extern "C" fn(i32)) -> usize;
     fn pthread_self() -> usize;
     fn pthread_kill(t: usize, sig: i32) -> i32;
-    fn mount(src: *const c_char, target: *const c_char, fstype: *const c_char, flags: u64, data: *const u8) -> i32;
+    fn mount(
+        src: *const c_char,
+        target: *const c_char,
+        fstype: *const c_char,
+        flags: u64,
+        data: *const u8,
+    ) -> i32;
     fn reboot(cmd: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
@@ -106,10 +112,12 @@ struct Stat {
 }
 
 fn blocking_stat(vcpu: &Vcpu) -> Result<Stat, String> {
-    let fd = ctl(vcpu.fd, KVM_GET_STATS_FD, 0).map_err(|e| format!("KVM_GET_STATS_FD errno {e}"))?;
+    let fd =
+        ctl(vcpu.fd, KVM_GET_STATS_FD, 0).map_err(|e| format!("KVM_GET_STATS_FD errno {e}"))?;
     let mut h = [0u32; 6];
     unsafe { pread(fd, h.as_mut_ptr().cast(), 24, 0) };
-    let (name_size, num_desc, desc_offset, data_offset) = (h[1] as usize, h[2] as usize, h[4] as i64, h[5] as i64);
+    let (name_size, num_desc, desc_offset, data_offset) =
+        (h[1] as usize, h[2] as usize, h[4] as i64, h[5] as i64);
     let step = 16 + name_size;
     let mut buf = vec![0u8; step * num_desc];
     unsafe { pread(fd, buf.as_mut_ptr(), buf.len(), desc_offset) };
@@ -117,7 +125,10 @@ fn blocking_stat(vcpu: &Vcpu) -> Result<Stat, String> {
         let name: Vec<u8> = d[16..].iter().copied().take_while(|&b| b != 0).collect();
         if name == b"blocking" {
             let off = u32::from_le_bytes(d[8..12].try_into().unwrap()) as i64;
-            return Ok(Stat { fd, offset: data_offset + off });
+            return Ok(Stat {
+                fd,
+                offset: data_offset + off,
+            });
         }
     }
     Err("no \"blocking\" stat".into())
@@ -262,14 +273,18 @@ mod arm {
         filter[8] = 2;
         let attr: [u64; 3] = [0, 0, ptr(&filter)];
         let fwd = ctl(vm, KVM_SET_DEVICE_ATTR, ptr(&attr));
-        say("gap1.smccc_filter_forward_psci_cpu_suspend", match fwd {
-            Ok(_) => "accepted".into(),
-            Err(e) => format!("rejected, errno {e}"),
-        });
+        say(
+            "gap1.smccc_filter_forward_psci_cpu_suspend",
+            match fwd {
+                Ok(_) => "accepted".into(),
+                Err(e) => format!("rejected, errno {e}"),
+            },
+        );
 
         let v = new_vcpu(kvm, vm);
         let mut init = [0u32; 8];
-        ctl(vm, KVM_ARM_PREFERRED_TARGET, init.as_mut_ptr() as u64).expect("KVM_ARM_PREFERRED_TARGET");
+        ctl(vm, KVM_ARM_PREFERRED_TARGET, init.as_mut_ptr() as u64)
+            .expect("KVM_ARM_PREFERRED_TARGET");
         init[1] |= 1 << 2;
         ctl(v.fd, KVM_ARM_VCPU_INIT, ptr(&init)).expect("KVM_ARM_VCPU_INIT");
         set(&v, CORE | 64, RAM).expect("pc");
@@ -279,7 +294,10 @@ mod arm {
         let uapi_timer_cval = sysreg(3, 3, 14, 0, 2);
         let uapi_timer_cnt = sysreg(3, 3, 14, 3, 2);
         let marker = 0x0012_3456_789a_bcde;
-        say("gap3.set_KVM_REG_ARM_TIMER_CVAL", format!("{:?}", set(&v, uapi_timer_cval, marker)));
+        say(
+            "gap3.set_KVM_REG_ARM_TIMER_CVAL",
+            format!("{:?}", set(&v, uapi_timer_cval, marker)),
+        );
 
         let main_thread = unsafe { pthread_self() };
         let mut phase = "start";
@@ -296,7 +314,13 @@ mod arm {
             let dt = t0.elapsed();
             match r {
                 Err(EINTR) if phase == "unarmed" => {
-                    say("gap1.wfi_without_timer", format!("KVM_RUN blocked {:.0} ms, then returned EINTR on our alarm: WFI stays in the kernel", dt.as_secs_f64() * 1e3));
+                    say(
+                        "gap1.wfi_without_timer",
+                        format!(
+                            "KVM_RUN blocked {:.0} ms, then returned EINTR on our alarm: WFI stays in the kernel",
+                            dt.as_secs_f64() * 1e3
+                        ),
+                    );
                     let r = irq(vm, 1);
                     say("gap1.irq_line_assert_to_wake", format!("{r:?}"));
                     phase = "woken";
@@ -306,19 +330,38 @@ mod arm {
                     let pc = get(&v, CORE | 64);
                     let cval = get(&v, uapi_timer_cval);
                     let cnt = get(&v, uapi_timer_cnt);
-                    say("gap1.watcher", format!("saw blocking=1 after {watch_ms:.3} ms of KVM_RUN; kicked vCPU; pc={pc:x?} timer_cval={cval:x?} timer_cnt={cnt:x?}"));
+                    say(
+                        "gap1.watcher",
+                        format!(
+                            "saw blocking=1 after {watch_ms:.3} ms of KVM_RUN; kicked vCPU; pc={pc:x?} timer_cval={cval:x?} timer_cnt={cnt:x?}"
+                        ),
+                    );
                     if let (Ok(cval), Ok(_)) = (cval, cnt) {
-                        say("gap1.jump_set_counter_to_cval", format!("{:?}", set(&v, uapi_timer_cnt, cval)));
+                        say(
+                            "gap1.jump_set_counter_to_cval",
+                            format!("{:?}", set(&v, uapi_timer_cnt, cval)),
+                        );
                     }
                     jumped = true;
                 }
                 Err(EINTR) if v.exit_reason() == EXIT_INTR && intr_exits < 20 => {
                     intr_exits += 1;
                     let level: u64 = v.at(304);
-                    say("timer.kvm_exit_intr", format!("KVM_RUN returned EINTR with KVM_EXIT_INTR, device_irq_level=0x{level:x}, phase {phase}, jumped {jumped}"));
+                    say(
+                        "timer.kvm_exit_intr",
+                        format!(
+                            "KVM_RUN returned EINTR with KVM_EXIT_INTR, device_irq_level=0x{level:x}, phase {phase}, jumped {jumped}"
+                        ),
+                    );
                 }
                 Err(e) => {
-                    say("error", format!("KVM_RUN errno {e} in phase {phase} after {:.0} ms", dt.as_secs_f64() * 1e3));
+                    say(
+                        "error",
+                        format!(
+                            "KVM_RUN errno {e} in phase {phase} after {:.0} ms",
+                            dt.as_secs_f64() * 1e3
+                        ),
+                    );
                     return;
                 }
                 Ok(EXIT_MMIO) => {
@@ -326,29 +369,68 @@ mod arm {
                     let data: u64 = v.at(40);
                     let tag = addr.wrapping_sub(REPORT);
                     match tag {
-                        0x00 => say("gap3.guest_reads_cntv_cval_el0", format!("0x{data:x} ({})", if data == marker { "equals the value set through KVM_REG_ARM_TIMER_CVAL: uapi name maps to CVAL" } else { "differs from the value set" })),
+                        0x00 => say(
+                            "gap3.guest_reads_cntv_cval_el0",
+                            format!(
+                                "0x{data:x} ({})",
+                                if data == marker {
+                                    "equals the value set through KVM_REG_ARM_TIMER_CVAL: uapi name maps to CVAL"
+                                } else {
+                                    "differs from the value set"
+                                }
+                            ),
+                        ),
                         0x08 => say("guest.cntvct", format!("0x{data:x}")),
                         0x10 => say("guest.cntfrq", format!("{data}")),
                         0x18 if faulted == 1 => {}
                         0x20 if faulted == 2 => {}
                         0x28 if faulted == 3 => {}
-                        0x18 => say("gap2.icc_sre_el1_read", format!("no trap to guest, value 0x{data:x}")),
+                        0x18 => say(
+                            "gap2.icc_sre_el1_read",
+                            format!("no trap to guest, value 0x{data:x}"),
+                        ),
                         0x20 => say("gap2.icc_pmr_el1_write", "no trap to guest".into()),
-                        0x28 => say("gap2.icc_iar1_el1_read", format!("no trap to guest, value 0x{data:x}")),
+                        0x28 => say(
+                            "gap2.icc_iar1_el1_read",
+                            format!("no trap to guest, value 0x{data:x}"),
+                        ),
                         0x80 => {
                             let step = get(&v, x(9)).unwrap_or(0);
                             faulted = step;
-                            let which = ["?", "icc_sre_el1_read", "icc_pmr_el1_write", "icc_iar1_el1_read"].get(step as usize).copied().unwrap_or("?");
-                            say(&format!("gap2.{which}"), format!("guest took an exception, ESR=0x{data:x} EC=0x{:x} (0x0 = UNDEF)", data >> 26));
+                            let which = [
+                                "?",
+                                "icc_sre_el1_read",
+                                "icc_pmr_el1_write",
+                                "icc_iar1_el1_read",
+                            ]
+                            .get(step as usize)
+                            .copied()
+                            .unwrap_or("?");
+                            say(
+                                &format!("gap2.{which}"),
+                                format!(
+                                    "guest took an exception, ESR=0x{data:x} EC=0x{:x} (0x0 = UNDEF)",
+                                    data >> 26
+                                ),
+                            );
                         }
                         0x30 => say("gap1.hvc_cpu_suspend_return_x0", format!("0x{data:x}")),
                         0x38 => phase = "unarmed",
                         0x40 => {
                             if phase == "woken" {
                                 let r = irq(vm, 0);
-                                say("gap1.wfi_without_timer_resumed", format!("guest ran on after the IRQ line; deassert {r:?}"));
+                                say(
+                                    "gap1.wfi_without_timer_resumed",
+                                    format!("guest ran on after the IRQ line; deassert {r:?}"),
+                                );
                             } else {
-                                say("gap1.wfi_without_timer", format!("returned to the guest after {:.0} ms without blocking", dt.as_secs_f64() * 1e3));
+                                say(
+                                    "gap1.wfi_without_timer",
+                                    format!(
+                                        "returned to the guest after {:.0} ms without blocking",
+                                        dt.as_secs_f64() * 1e3
+                                    ),
+                                );
                             }
                             phase = "after_unarmed";
                         }
@@ -363,7 +445,10 @@ mod arm {
                                     std::thread::spawn(move || {
                                         while start.elapsed() < Duration::from_secs(8) {
                                             if stat.read() == 1 {
-                                                kicked.store(start.elapsed().as_micros().max(1) as u64, Ordering::SeqCst);
+                                                kicked.store(
+                                                    start.elapsed().as_micros().max(1) as u64,
+                                                    Ordering::SeqCst,
+                                                );
                                                 unsafe { pthread_kill(main_thread, SIGUSR1) };
                                                 return;
                                             }
@@ -375,11 +460,24 @@ mod arm {
                             }
                         }
                         0x50 => {
-                            let wall = armed_at.map(|t| t.elapsed().as_secs_f64() * 1e3).unwrap_or(f64::NAN);
-                            say("gap1.timer_wait_result", format!("guest passed its 4 s timer after {wall:.1} ms wall time; counter jumped by us: {jumped}"));
+                            let wall = armed_at
+                                .map(|t| t.elapsed().as_secs_f64() * 1e3)
+                                .unwrap_or(f64::NAN);
+                            say(
+                                "gap1.timer_wait_result",
+                                format!(
+                                    "guest passed its 4 s timer after {wall:.1} ms wall time; counter jumped by us: {jumped}"
+                                ),
+                            );
                         }
                         0x58 => {
-                            say("done", format!("guest finished in {:.0} ms", t_start.elapsed().as_secs_f64() * 1e3));
+                            say(
+                                "done",
+                                format!(
+                                    "guest finished in {:.0} ms",
+                                    t_start.elapsed().as_secs_f64() * 1e3
+                                ),
+                            );
                             return;
                         }
                         t => say("unexpected_mmio", format!("offset 0x{t:x} data 0x{data:x}")),
@@ -387,15 +485,24 @@ mod arm {
                 }
                 Ok(EXIT_HYPERCALL) => {
                     let nr: u64 = v.at(32);
-                    say("gap1.hypercall_exit_to_userspace", format!("function 0x{nr:x}"));
+                    say(
+                        "gap1.hypercall_exit_to_userspace",
+                        format!("function 0x{nr:x}"),
+                    );
                     let _ = set(&v, x(0), 0xabcd);
                 }
                 Ok(EXIT_INTR) => {
                     let level: u64 = v.at(304);
-                    say("timer.exit_intr", format!("device_irq_level=0x{level:x} in phase {phase}"));
+                    say(
+                        "timer.exit_intr",
+                        format!("device_irq_level=0x{level:x} in phase {phase}"),
+                    );
                 }
                 Ok(reason) => {
-                    say("error", format!("unexpected exit reason {reason} in phase {phase}"));
+                    say(
+                        "error",
+                        format!("unexpected exit reason {reason} in phase {phase}"),
+                    );
                     return;
                 }
             }
@@ -432,7 +539,11 @@ mod x86 {
             regs[16] = 0x1000;
             regs[17] = 2;
             ctl(v.fd, KVM_SET_REGS, ptr(&regs)).expect("set regs");
-            let label = if irqchip { "x86.with_in_kernel_irqchip" } else { "x86.userspace_irqchip" };
+            let label = if irqchip {
+                "x86.with_in_kernel_irqchip"
+            } else {
+                "x86.userspace_irqchip"
+            };
             let mut hlts = 0;
             for _ in 0..8 {
                 let t0 = Instant::now();
@@ -445,13 +556,25 @@ mod x86 {
                     }
                     Ok(EXIT_HLT) => {
                         hlts += 1;
-                        say(label, format!("HLT exits to userspace (KVM_EXIT_HLT) after {:.3} ms", t0.elapsed().as_secs_f64() * 1e3));
+                        say(
+                            label,
+                            format!(
+                                "HLT exits to userspace (KVM_EXIT_HLT) after {:.3} ms",
+                                t0.elapsed().as_secs_f64() * 1e3
+                            ),
+                        );
                         if hlts == 2 {
                             break;
                         }
                     }
                     Err(EINTR) => {
-                        say(label, format!("HLT blocked in the kernel {:.0} ms until our alarm", t0.elapsed().as_secs_f64() * 1e3));
+                        say(
+                            label,
+                            format!(
+                                "HLT blocked in the kernel {:.0} ms until our alarm",
+                                t0.elapsed().as_secs_f64() * 1e3
+                            ),
+                        );
                         break;
                     }
                     other => {
@@ -484,13 +607,22 @@ fn main() {
         signal(SIGUSR1, on_signal);
     }
     say("arch", std::env::consts::ARCH.into());
-    say("kernel", std::fs::read_to_string("/proc/version").unwrap_or_default().trim().into());
+    say(
+        "kernel",
+        std::fs::read_to_string("/proc/version")
+            .unwrap_or_default()
+            .trim()
+            .into(),
+    );
     let path = CString::new("/dev/kvm").unwrap();
     let kvm = unsafe { open(path.as_ptr(), 2) };
     if kvm < 0 {
         say("kvm", format!("cannot open /dev/kvm, errno {}", errno()));
     } else {
-        say("kvm.api_version", format!("{:?}", ctl(kvm, KVM_GET_API_VERSION, 0)));
+        say(
+            "kvm.api_version",
+            format!("{:?}", ctl(kvm, KVM_GET_API_VERSION, 0)),
+        );
         #[cfg(target_arch = "aarch64")]
         arm::probe(kvm);
         #[cfg(target_arch = "x86_64")]

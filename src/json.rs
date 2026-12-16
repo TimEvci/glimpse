@@ -47,7 +47,9 @@ impl Parser<'_> {
                 }
                 loop {
                     self.ws();
-                    let Json::Str(k) = self.string()? else { unreachable!() };
+                    let Json::Str(k) = self.string()? else {
+                        unreachable!()
+                    };
                     self.eat(b':')?;
                     let v = self.value()?;
                     if fields.iter().any(|(f, _)| *f == k) {
@@ -101,11 +103,18 @@ impl Parser<'_> {
             }
             Some(c) if *c == b'-' || c.is_ascii_digit() => {
                 let start = self.i;
-                while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                while self.i < self.s.len()
+                    && matches!(
+                        self.s[self.i],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
+                {
                     self.i += 1;
                 }
                 let t = std::str::from_utf8(&self.s[start..self.i]).unwrap();
-                t.parse().map(Json::Num).map_err(|_| self.err(&format!("bad number {t}")))
+                t.parse()
+                    .map(Json::Num)
+                    .map_err(|_| self.err(&format!("bad number {t}")))
             }
             _ => Err(self.err("expected a value")),
         }
@@ -117,7 +126,9 @@ impl Parser<'_> {
         self.i += 1;
         let mut out = String::new();
         loop {
-            let Some(&c) = self.s.get(self.i) else { return Err(self.err("unterminated string")) };
+            let Some(&c) = self.s.get(self.i) else {
+                return Err(self.err("unterminated string"));
+            };
             self.i += 1;
             match c {
                 b'"' => return Ok(Json::Str(out)),
@@ -132,8 +143,10 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'r' => out.push('\r'),
                         b'u' => {
-                            let hex = std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| self.err("bad \\u"))?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u"))?;
+                            let hex = std::str::from_utf8(&self.s[self.i..self.i + 4])
+                                .map_err(|_| self.err("bad \\u"))?;
+                            let cp =
+                                u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u"))?;
                             out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                             self.i += 4;
                         }
@@ -146,7 +159,10 @@ impl Parser<'_> {
                     while end < self.s.len() && self.s[end] != b'"' && self.s[end] != b'\\' {
                         end += 1;
                     }
-                    out.push_str(std::str::from_utf8(&self.s[start..end]).map_err(|_| self.err("invalid UTF-8"))?);
+                    out.push_str(
+                        std::str::from_utf8(&self.s[start..end])
+                            .map_err(|_| self.err("invalid UTF-8"))?,
+                    );
                     self.i = end;
                 }
             }
@@ -156,7 +172,10 @@ impl Parser<'_> {
 
 impl Json {
     pub fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { s: text.as_bytes(), i: 0 };
+        let mut p = Parser {
+            s: text.as_bytes(),
+            i: 0,
+        };
         let v = p.value()?;
         p.ws();
         if p.i != p.s.len() {
@@ -207,11 +226,20 @@ impl Json {
             Json::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
             Json::Num(n) => format!("{n}"),
             Json::Str(s) => quote(s),
-            Json::Arr(a) => format!("[{}]", a.iter().map(Json::canonical).collect::<Vec<_>>().join(",")),
+            Json::Arr(a) => format!(
+                "[{}]",
+                a.iter().map(Json::canonical).collect::<Vec<_>>().join(",")
+            ),
             Json::Obj(f) => {
                 let mut f: Vec<_> = f.iter().collect();
                 f.sort_by(|a, b| a.0.cmp(&b.0));
-                format!("{{{}}}", f.iter().map(|(k, v)| format!("{}:{}", quote(k), v.canonical())).collect::<Vec<_>>().join(","))
+                format!(
+                    "{{{}}}",
+                    f.iter()
+                        .map(|(k, v)| format!("{}:{}", quote(k), v.canonical()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
             }
         }
     }
