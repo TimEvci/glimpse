@@ -342,16 +342,42 @@ impl Case {
             .map(|(name, extra)| {
                 let mut lines = base.clone();
                 lines.extend(extra);
+                let mut textof: Vec<&str> = Vec::new();
+                let mut need_text = false;
+                let mut need_dom = false;
+                let mut need_final_shot = false;
                 for p in &self.properties {
-                    if let Property::Text { target, branch, .. } = p
-                        && branch.as_ref().is_none_or(|b| *b == name)
-                    {
-                        lines.push(format!("observe textof {target}"));
+                    match p {
+                        Property::Text { target, branch, .. } if branch.as_ref().is_none_or(|b| *b == name) => {
+                            if !textof.contains(&target.as_str()) {
+                                textof.push(target.as_str());
+                            }
+                        }
+                        Property::Same { branches, on } if branches.iter().any(|b| *b == name) => {
+                            need_text |= on.iter().any(|o| o == "text");
+                            need_dom |= on.iter().any(|o| o == "dom");
+                            need_final_shot |= on.iter().any(|o| o == "frame:final");
+                        }
+                        Property::Frame { name: frame_name, branch, .. }
+                            if frame_name == "final" && branch.as_ref().is_none_or(|b| *b == name) =>
+                        {
+                            need_final_shot = true;
+                        }
+                        _ => {}
                     }
                 }
-                lines.push("observe text".into());
-                lines.push("observe dom".into());
-                lines.push("shot final".into());
+                for target in textof {
+                    lines.push(format!("observe textof {target}"));
+                }
+                if need_text {
+                    lines.push("observe text".into());
+                }
+                if need_dom {
+                    lines.push("observe dom".into());
+                }
+                if need_final_shot {
+                    lines.push("shot final".into());
+                }
                 (name, lines)
             })
             .collect()
@@ -469,5 +495,234 @@ impl Property {
                 if wrong.is_empty() { (true, what) } else { (false, format!("{what}: got {}", wrong.join("; "))) }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_case(src: &str) -> Case {
+        let json = Json::parse(src).expect("valid JSON");
+        Case::from_json(&json).expect("valid case")
+    }
+
+    #[test]
+    fn logged_and_final_frame_emits_only_shot_final() {
+        for is in ["?", "0123456789abcdef"] {
+            let case = parse_case(&format!(
+                r#"{{
+                    "case": "journey",
+                    "world": {{ "snapshot": "target/snap-warm" }},
+                    "actions": [
+                        {{ "do": "call", "fn": "start", "arg": "clean" }},
+                        {{ "do": "advance", "ms": 8000 }}
+                    ],
+                    "properties": [
+                        {{ "logged": "GLIMPSE VERDICT pass" }},
+                        {{ "frame": "final", "is": "{is}" }}
+                    ]
+                }}"#
+            ));
+            let branches = case.branch_lines();
+            assert_eq!(branches.len(), 1);
+            assert_eq!(branches[0].0, "main");
+            assert_eq!(branches[0].1, vec!["call start clean", "advance 8000", "shot final"]);
+        }
+    }
+
+    #[test]
+    fn same_on_all_observables_and_text_preserves_order() {
+        let case = parse_case(
+            r#"{
+                "case": "pay-double-click",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [
+                    { "do": "navigate", "url": "file:///pay.html" },
+                    { "do": "type", "target": { "verify": "checkout.card" }, "text": "4242" }
+                ],
+                "forks": {
+                    "once": [
+                        { "do": "activate", "target": { "role": "button", "name": "Pay" } },
+                        { "do": "advance", "ms": 1000 }
+                    ],
+                    "twice": [
+                        { "do": "activate", "target": { "role": "button", "name": "Pay" }, "times": 2 },
+                        { "do": "advance", "ms": 1000 }
+                    ]
+                },
+                "properties": [
+                    { "same": ["once", "twice"], "on": ["text", "dom", "frame:final"] },
+                    { "text": { "verify": "checkout.status" }, "is": "Charged 1 time" },
+                    { "absent": "4242", "in": ["console"] },
+                    { "budget": "host_ms", "max": 500 }
+                ]
+            }"#,
+        );
+        let branches = case.branch_lines();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].0, "once");
+        assert_eq!(
+            branches[0].1,
+            vec![
+                "navigate file:///pay.html",
+                "type verify checkout.card 4242",
+                "activate 1 role button Pay",
+                "advance 1000",
+                "observe textof checkout.status",
+                "observe text",
+                "observe dom",
+                "shot final",
+            ]
+        );
+        assert_eq!(branches[1].0, "twice");
+        assert_eq!(
+            branches[1].1,
+            vec![
+                "navigate file:///pay.html",
+                "type verify checkout.card 4242",
+                "activate 2 role button Pay",
+                "advance 1000",
+                "observe textof checkout.status",
+                "observe text",
+                "observe dom",
+                "shot final",
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_and_budget_only_emit_no_end_of_branch_observables() {
+        let case = parse_case(
+            r#"{
+                "case": "budget-and-absent",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [
+                    { "do": "navigate", "url": "file:///pay.html" },
+                    { "do": "advance", "ms": 500 }
+                ],
+                "properties": [
+                    { "absent": "secret", "in": ["console", "memory"] },
+                    { "budget": "host_ms", "max": 500 }
+                ]
+            }"#,
+        );
+        let branches = case.branch_lines();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].0, "main");
+        assert_eq!(branches[0].1, vec!["navigate file:///pay.html", "advance 500"]);
+    }
+
+    #[test]
+    fn multi_branch_subset_scopes_observables_per_branch() {
+        let case = parse_case(
+            r#"{
+                "case": "multi-branch-subset",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [
+                    { "do": "navigate", "url": "file:///app.html" }
+                ],
+                "forks": {
+                    "a": [{ "do": "advance", "ms": 100 }],
+                    "b": [{ "do": "advance", "ms": 200 }],
+                    "c": [{ "do": "shot", "name": "mid" }, { "do": "advance", "ms": 300 }]
+                },
+                "properties": [
+                    { "same": ["a", "b"], "on": ["text"] },
+                    { "frame": "final", "is": "?", "branch": "b" },
+                    { "frame": "mid", "is": "0123456789abcdef", "branch": "c" },
+                    { "text": { "verify": "status.a" }, "is": "ok", "branch": "a" },
+                    { "logged": "done", "branch": "c" }
+                ]
+            }"#,
+        );
+        let branches = case.branch_lines();
+        assert_eq!(branches.len(), 3);
+        assert_eq!(branches[0].0, "a");
+        assert_eq!(
+            branches[0].1,
+            vec!["navigate file:///app.html", "advance 100", "observe textof status.a", "observe text"]
+        );
+        assert_eq!(branches[1].0, "b");
+        assert_eq!(
+            branches[1].1,
+            vec!["navigate file:///app.html", "advance 200", "observe text", "shot final"]
+        );
+        assert_eq!(branches[2].0, "c");
+        assert_eq!(
+            branches[2].1,
+            vec!["navigate file:///app.html", "shot mid", "advance 300"]
+        );
+    }
+
+    #[test]
+    fn textof_deduplicates_preserving_first_seen_order() {
+        let case = parse_case(
+            r#"{
+                "case": "dedup-textof",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [
+                    { "do": "advance", "ms": 10 }
+                ],
+                "properties": [
+                    { "text": { "verify": "second" }, "is": "2" },
+                    { "text": { "verify": "first" }, "is": "1" },
+                    { "text": { "verify": "second" }, "is": "2" },
+                    { "text": { "verify": "third" }, "is": "3" },
+                    { "text": { "verify": "first" }, "is": "1", "branch": "main" }
+                ]
+            }"#,
+        );
+        let branches = case.branch_lines();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(
+            branches[0].1,
+            vec!["advance 10", "observe textof second", "observe textof first", "observe textof third"]
+        );
+    }
+
+    #[test]
+    fn regression_never_emits_unused_end_of_branch_observables() {
+        let case = parse_case(
+            r#"{
+                "case": "no-unused-observables",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [
+                    { "do": "advance", "ms": 50 }
+                ],
+                "forks": {
+                    "only_dom": [],
+                    "only_text": [],
+                    "only_frame": [],
+                    "none": []
+                },
+                "properties": [
+                    { "same": ["only_dom", "only_text"], "on": ["dom"] },
+                    { "same": ["only_text", "only_frame"], "on": ["text"] },
+                    { "frame": "final", "is": "?", "branch": "only_frame" },
+                    { "logged": "ok", "branch": "none" },
+                    { "absent": "err", "in": ["console"], "branch": "none" },
+                    { "budget": "exits", "max": 1000, "branch": "none" },
+                    { "text": { "verify": "el" }, "is": "v", "branch": "none" }
+                ]
+            }"#,
+        );
+        let by_name: std::collections::BTreeMap<String, Vec<String>> = case.branch_lines().into_iter().collect();
+
+        assert!(!by_name["only_dom"].contains(&"observe text".to_string()));
+        assert!(by_name["only_dom"].contains(&"observe dom".to_string()));
+        assert!(!by_name["only_dom"].contains(&"shot final".to_string()));
+
+        assert!(by_name["only_text"].contains(&"observe text".to_string()));
+        assert!(by_name["only_text"].contains(&"observe dom".to_string()));
+        assert!(!by_name["only_text"].contains(&"shot final".to_string()));
+
+        assert!(by_name["only_frame"].contains(&"observe text".to_string()));
+        assert!(!by_name["only_frame"].contains(&"observe dom".to_string()));
+        assert!(by_name["only_frame"].contains(&"shot final".to_string()));
+
+        assert!(!by_name["none"].contains(&"observe text".to_string()));
+        assert!(!by_name["none"].contains(&"observe dom".to_string()));
+        assert!(!by_name["none"].contains(&"shot final".to_string()));
     }
 }
