@@ -1,35 +1,36 @@
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 Clock: real (the host sleeps until the deadline; macOS often oversleeps)
    sleep |    guest saw |    wall time
-    1 ms |     1.515 ms |     1.529 ms
-   16 ms |    24.018 ms |    24.023 ms
-  100 ms |   110.059 ms |   110.073 ms
-     1 s |  1002.024 ms |  1002.044 ms
+    1 ms |     1.526 ms |     1.548 ms
+   16 ms |    24.053 ms |    24.066 ms
+  100 ms |   106.031 ms |   106.045 ms
+     1 s |  1004.984 ms |  1005.006 ms
 
 Clock: jump (Glimpse moves the guest clock to the timer deadline)
    sleep |        guest saw |    late by (max) | guest saw spread |  wall (median) | exits
-    1 ms |         1.002 ms |           7.1 µs |   120 ticks/5.0 µs |         7.9 µs |     1
-   16 ms |        16.002 ms |           2.6 µs |    12 ticks/0.5 µs |         7.9 µs |     1
-  100 ms |       100.002 ms |           2.3 µs |     6 ticks/0.2 µs |         7.9 µs |     1
-     1 s |      1000.002 ms |           2.3 µs |     5 ticks/0.2 µs |         7.9 µs |     1
+    1 ms |         1.002 ms |           7.8 µs |   138 ticks/5.8 µs |         7.9 µs |     1
+   16 ms |        16.002 ms |           2.3 µs |     5 ticks/0.2 µs |         7.9 µs |     1
+  100 ms |       100.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.9 µs |     1
+     1 s |      1000.002 ms |           2.2 µs |     3 ticks/0.1 µs |         7.9 µs |     1
    1 min |     60000.002 ms |           2.3 µs |     5 ticks/0.2 µs |         7.9 µs |     1
-     1 h |   3600000.002 ms |           2.6 µs |    13 ticks/0.5 µs |         7.9 µs |     1
-     1 d |  86400000.002 ms |           2.4 µs |     7 ticks/0.3 µs |         7.9 µs |     1
+     1 h |   3600000.002 ms |           2.3 µs |     6 ticks/0.2 µs |         7.8 µs |     1
+     1 d |  86400000.002 ms |           2.2 µs |     4 ticks/0.2 µs |         7.9 µs |     1
 
-Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 15.6 ms. Speedup 3692x.
+Animation: 3600 frames of 16 ms. Guest saw 57.60 s. Wall time 13.8 ms. Speedup 4167x.
 
 All clock-jump claims hold.
-snapshot: 5586 of 131072 memory chunks are non-zero (87 MB)
-snapshot: wrote target/snap in 319.6 ms
-  sleep 1 ms, guest saw 1.062 ms
-  sleep 16 ms, guest saw 16.056 ms
+snapshot: 5555 of 131072 memory chunks are non-zero (86 MB)
+snapshot: wrote target/snap in 358.9 ms
+  sleep 1 ms, guest saw 1.065 ms
   sleep 16 ms, guest saw 16.055 ms
-  sleep 100 ms, guest saw 100.055 ms
-  sleep 1000 ms, guest saw 1000.060 ms
-  sleep 60000 ms, guest saw 60000.057 ms
-  sleep 3600000 ms, guest saw 3600000.064 ms
-boot clock=jump ready=681.5 ms total=788.4 ms exits=82291 jumps=20068 skipped=3662.993 s
+  sleep 16 ms, guest saw 16.055 ms
+  sleep 100 ms, guest saw 100.056 ms
+  sleep 1000 ms, guest saw 1000.061 ms
+  sleep 60000 ms, guest saw 60000.055 ms
+  sleep 3600000 ms, guest saw 3600000.056 ms
+boot clock=jump ready=746.2 ms total=847.7 ms exits=82264 jumps=20062 skipped=3663.000 s
 stopped: journey done
-worlds n=20 clock=jump process_setup=1.8 ms restore_median=0.266 ms ready_median=0.436 ms ready_max=0.540 ms world_total_median=102.4 ms all=2063.1 ms
+worlds n=20 clock=jump process_setup=1.8 ms restore_median=0.283 ms ready_median=0.463 ms ready_max=1.113 ms world_total_median=103.0 ms all=2097.3 ms
 stopped: all worlds done
 snapshot target/snap-other was made by back end "kvm-arm64", this build runs "hvf-arm64"
+case run refuses a snapshot from another back end

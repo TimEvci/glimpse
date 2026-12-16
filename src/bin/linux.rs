@@ -24,7 +24,7 @@ mod backend;
 #[path = "../hvf.rs"]
 mod hvf;
 
-use backend::{Backend, Exit, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0};
+use backend::{Backend, Exit, SysRegAccess, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0};
 
 #[cfg(target_os = "macos")]
 type Platform = hvf::Hvf;
@@ -58,10 +58,6 @@ const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_PRIVATE: i32 = 0x02;
 const CPSR_EL1H_MASKED: u64 = 0x3c5;
 
-const EC_WFX: u64 = 0x01;
-const EC_HVC64: u64 = 0x16;
-const EC_SYSREG: u64 = 0x18;
-const EC_DABT_LOWER: u64 = 0x24;
 
 const PSCI_VERSION: u64 = 0x8400_0000;
 const PSCI_MIGRATE_INFO_TYPE: u64 = 0x8400_0006;
@@ -339,10 +335,6 @@ impl<B: Backend> Vm<B> {
     fn sys_reg(&self, r: u16) -> u64 {
         self.cpu.sys_reg(r).unwrap_or_else(|| panic!("get_sys_reg 0x{r:x} failed"))
     }
-    fn advance_pc(&mut self) {
-        let pc = self.reg(REG_PC);
-        self.set_reg(REG_PC, pc + 4);
-    }
     fn guest_now(&self) -> u64 {
         self.cpu.guest_counter()
     }
@@ -369,7 +361,7 @@ impl<B: Backend> Vm<B> {
                 self.set_guest_now(deadline);
             }
             Clock::Real => {
-                std::thread::sleep(self.cpu.ticks_to_duration(deadline - now));
+                std::thread::sleep(Duration::from_nanos(((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64));
             }
         }
     }
@@ -447,22 +439,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
-    fn mmio(&mut self, syndrome: u64, addr: u64) -> Result<(), String> {
-        let iss_valid = syndrome & (1 << 24) != 0;
-        if !iss_valid {
-            return Err(format!("MMIO at 0x{addr:x} without a valid syndrome"));
-        }
-        let rt = ((syndrome >> 16) & 0x1f) as u32;
-        let write = syndrome & (1 << 6) != 0;
-        let size = 1u64 << ((syndrome >> 22) & 3);
-        let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
-        let value = if write && rt != 31 {
-            Some(self.reg(REG_X0 + rt) & mask)
-        } else if write {
-            Some(0)
-        } else {
-            None
-        };
+    fn mmio(&mut self, addr: u64, size: u64, value: Option<u64>) -> Result<u64, String> {
         let result = if (UART..UART + UART_SIZE).contains(&addr) {
             match value {
                 Some(v) => {
@@ -488,29 +465,13 @@ impl<B: Backend> Vm<B> {
         } else {
             return Err(format!("MMIO at unmapped address 0x{addr:x}"));
         };
-        if value.is_none() && rt != 31 {
-            self.set_reg(REG_X0 + rt, result & mask);
-        }
-        self.advance_pc();
-        Ok(())
+        Ok(result)
     }
 
-    fn sysreg(&mut self, syndrome: u64) {
+    fn sysreg(&mut self, r: SysRegAccess, write: Option<u64>) -> u64 {
         self.stats.sysreg_traps += 1;
-        let read = syndrome & 1 == 1;
-        let rt = ((syndrome >> 5) & 0x1f) as u32;
-        let op0 = (syndrome >> 20) & 3;
-        let op2 = (syndrome >> 17) & 7;
-        let op1 = (syndrome >> 14) & 7;
-        let crn = (syndrome >> 10) & 0xf;
-        let crm = (syndrome >> 1) & 0xf;
-        let write = if read {
-            None
-        } else if rt == 31 {
-            Some(0)
-        } else {
-            Some(self.reg(REG_X0 + rt))
-        };
+        let read = write.is_none();
+        let SysRegAccess { op0, op1, crn, crm, op2 } = r;
         let value = match self.gic.sysreg(op0, op1, crn, crm, op2, write) {
             Some((v, eoi)) => {
                 self.stats.gic_traps += 1;
@@ -527,10 +488,7 @@ impl<B: Backend> Vm<B> {
                 0
             }
         };
-        if read && rt != 31 {
-            self.set_reg(REG_X0 + rt, value);
-        }
-        self.advance_pc();
+        value
     }
 
     fn psci(&mut self) -> Option<&'static str> {
@@ -557,13 +515,10 @@ impl<B: Backend> Vm<B> {
             if self.ready_at.is_none() {
                 let kind = match &exit {
                     Exit::TimerFired => "vtimer",
-                    Exit::Exception { syndrome, .. } => match (syndrome >> 26) & 0x3f {
-                        EC_WFX => "wfx",
-                        EC_SYSREG => "sysreg",
-                        EC_DABT_LOWER => "mmio",
-                        EC_HVC64 => "hvc",
-                        _ => "other",
-                    },
+                    Exit::Idle => "wfx",
+                    Exit::SysReg { .. } => "sysreg",
+                    Exit::Mmio { .. } => "mmio",
+                    Exit::Hypercall => "hvc",
                     _ => "other",
                 };
                 let e = self.trace.entry(kind).or_insert((0, 0.0));
@@ -576,35 +531,24 @@ impl<B: Backend> Vm<B> {
                     self.stats.vtimer_exits += 1;
                     self.gic.raise(gic::VTIMER_INTID);
                 }
-                Exit::Exception { syndrome, ipa: addr } => {
-                    match (syndrome >> 26) & 0x3f {
-                        EC_WFX => {
-                            if syndrome & 1 == 0 {
-                                self.idle();
-                            }
-                            self.advance_pc();
-                        }
-                        EC_HVC64 => {
-                            if let Some(why) = self.psci() {
-                                return Ok(why);
-                            }
-                        }
-                        EC_SYSREG => self.sysreg(syndrome),
-                        EC_DABT_LOWER => {
-                            self.mmio(syndrome, addr)?;
-                            if self.done {
-                                return Ok("journey done");
-                            }
-                        }
-                        ec => {
-                            return Err(format!(
-                                "unhandled exception ec=0x{ec:x} syndrome=0x{syndrome:x} pc=0x{:x}",
-                                self.reg(REG_PC)
-                            ));
-                        }
+                Exit::Idle => self.idle(),
+                Exit::Hypercall => {
+                    if let Some(why) = self.psci() {
+                        return Ok(why);
                     }
                 }
-                Exit::Other(r) => return Err(format!("unexpected exit reason {r}")),
+                Exit::SysReg { reg, write } => {
+                    let v = self.sysreg(reg, write);
+                    self.cpu.complete(v);
+                }
+                Exit::Mmio { addr, size, write } => {
+                    let v = self.mmio(addr, size, write)?;
+                    self.cpu.complete(v);
+                    if self.done {
+                        return Ok("journey done");
+                    }
+                }
+                Exit::Error(e) => return Err(e),
             }
         }
     }
@@ -700,12 +644,16 @@ fn map_snapshot(dir: &Path) -> *mut u8 {
     p.cast()
 }
 
-fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
+fn check_backend(dir: &Path) {
     let made_by = std::fs::read_to_string(dir.join("backend.txt")).unwrap_or_default();
     if made_by.trim() != Platform::ID {
         eprintln!("snapshot {} was made by back end {:?}, this build runs {:?}", dir.display(), made_by.trim(), Platform::ID);
         std::process::exit(2);
     }
+}
+
+fn read_state(dir: &Path) -> (Vec<u64>, gic::Gic) {
+    check_backend(dir);
     let bytes = std::fs::read(dir.join("state.bin")).expect("state.bin");
     let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let cpu_len = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2 + 2;
@@ -1054,6 +1002,7 @@ fn case_run(args: &[String]) -> ExitCode {
     };
     let case_hash = sha256::hex(parsed.canonical().as_bytes());
     let dir = PathBuf::from(&c.snapshot);
+    check_backend(&dir);
     let world_hash = std::fs::read_to_string(dir.join("world.txt")).unwrap_or_default().trim().to_string();
     if world_hash.is_empty() {
         println!("invalid case {path}: snapshot {} has no world.txt", dir.display());

@@ -3,8 +3,8 @@ set -o pipefail
 cd "$(dirname "$0")"
 TC="$(cd .. && pwd)/.toolchain"
 export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
-if grep -n "hv_[a-z]" src/*.rs src/bin/*.rs | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then
-  echo "FAIL: Hypervisor.framework calls outside src/hvf.rs"; exit 1
+if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then
+  echo "FAIL: Hypervisor.framework details outside src/hvf.rs"; exit 1
 fi
 "$CARGO_HOME/bin/cargo" build --release --quiet
 "$CARGO_HOME/bin/cargo" test --release --quiet --bin linux 2>&1 | grep -E "test result"
@@ -19,4 +19,11 @@ code=$?
 set -e
 echo "$out" | grep "made by back end" || true
 [ "$code" -eq 2 ] && echo "$out" | grep -q "made by back end" || { echo "FAIL: a snapshot from another back end was not refused"; exit 1; }
-rm -rf target/snap-other
+sed 's|target/snap-warm|target/snap-other|' cases/pay-double-click.json > target/case-other.json
+set +e
+out=$(target/release/linux case run target/case-other.json 2>&1)
+code=$?
+set -e
+[ "$code" -eq 2 ] && echo "$out" | grep -q "made by back end" || { echo "FAIL: case run did not refuse a snapshot from another back end"; exit 1; }
+echo "case run refuses a snapshot from another back end"
+rm -rf target/snap-other target/case-other.json

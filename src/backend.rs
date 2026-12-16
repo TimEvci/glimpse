@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 pub const REG_X0: u32 = 0;
 pub const REG_PC: u32 = 31;
 pub const REG_CPSR: u32 = 34;
@@ -8,11 +6,25 @@ pub const SYS_REG_MPIDR_EL1: u16 = 0xc005;
 pub const SYS_REG_CNTV_CTL_EL0: u16 = 0xdf19;
 pub const SYS_REG_CNTV_CVAL_EL0: u16 = 0xdf1a;
 
+pub struct SysRegAccess {
+    pub op0: u64,
+    pub op1: u64,
+    pub crn: u64,
+    pub crm: u64,
+    pub op2: u64,
+}
+
+/// A decoded guest exit. After `Mmio` and `SysReg`, call `Backend::complete` once with the
+/// read result (any value for a write); the back end writes the target register and steps the PC.
 pub enum Exit {
-    Exception { syndrome: u64, ipa: u64 },
+    Mmio { addr: u64, size: u64, write: Option<u64> },
+    SysReg { reg: SysRegAccess, write: Option<u64> },
+    Hypercall,
+    Idle,
+    /// The guest virtual timer fired. The back end masks it until `set_timer_masked(false)`.
     TimerFired,
     Canceled,
-    Other(u32),
+    Error(String),
 }
 
 pub trait Backend: Sized {
@@ -29,9 +41,9 @@ pub trait Backend: Sized {
     fn counter_freq(&self) -> u64;
     fn guest_counter(&self) -> u64;
     fn set_guest_counter(&mut self, ticks: u64);
-    fn ticks_to_duration(&self, ticks: u64) -> Duration;
     fn timer_masked(&self) -> bool;
     fn set_timer_masked(&mut self, masked: bool);
     fn set_irq(&mut self, level: bool);
     fn run(&mut self) -> Exit;
+    fn complete(&mut self, value: u64);
 }

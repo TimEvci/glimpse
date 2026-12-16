@@ -1,7 +1,17 @@
 use std::ffi::c_void;
-use std::time::Duration;
 
-use crate::backend::{Backend, Exit, SYS_REG_MPIDR_EL1};
+use crate::backend::{Backend, Exit, REG_PC, REG_X0, SYS_REG_MPIDR_EL1, SysRegAccess};
+
+const EC_WFX: u64 = 0x01;
+const EC_HVC64: u64 = 0x16;
+const EC_SYSREG: u64 = 0x18;
+const EC_DABT_LOWER: u64 = 0x24;
+
+struct Pending {
+    rt: u32,
+    read: bool,
+    mask: u64,
+}
 
 #[allow(non_camel_case_types)]
 mod ffi {
@@ -21,12 +31,6 @@ mod ffi {
     pub struct hv_vcpu_exit_t {
         pub reason: u32,
         pub exception: hv_vcpu_exit_exception_t,
-    }
-
-    #[repr(C)]
-    pub struct mach_timebase_info {
-        pub numer: u32,
-        pub denom: u32,
     }
 
     pub const EXIT_CANCELED: u32 = 0;
@@ -56,7 +60,6 @@ mod ffi {
 
     unsafe extern "C" {
         pub fn mach_absolute_time() -> u64;
-        pub fn mach_timebase_info(info: *mut mach_timebase_info) -> i32;
     }
 }
 
@@ -71,7 +74,7 @@ pub struct Hvf {
     exit: *mut ffi::hv_vcpu_exit_t,
     offset: u64,
     freq: u64,
-    tb: (u64, u64),
+    pending: Option<Pending>,
 }
 
 impl Backend for Hvf {
@@ -80,16 +83,14 @@ impl Backend for Hvf {
     fn new() -> Hvf {
         let mut vcpu = 0;
         let mut exit = std::ptr::null_mut();
-        let mut tb = ffi::mach_timebase_info { numer: 0, denom: 0 };
         let freq: u64;
         unsafe {
             ok("hv_vm_create", ffi::hv_vm_create(std::ptr::null_mut()));
             ok("hv_vcpu_create", ffi::hv_vcpu_create(&mut vcpu, &mut exit, std::ptr::null_mut()));
             ok("mpidr", ffi::hv_vcpu_set_sys_reg(vcpu, SYS_REG_MPIDR_EL1, 0x8000_0000));
-            ffi::mach_timebase_info(&mut tb);
             std::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
         }
-        let mut hvf = Hvf { vcpu, exit, offset: 0, freq, tb: (tb.numer as u64, tb.denom as u64) };
+        let mut hvf = Hvf { vcpu, exit, offset: 0, freq, pending: None };
         hvf.set_guest_counter(0);
         hvf
     }
@@ -159,10 +160,6 @@ impl Backend for Hvf {
         ok("set_vtimer_offset", unsafe { ffi::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset) });
     }
 
-    fn ticks_to_duration(&self, ticks: u64) -> Duration {
-        Duration::from_nanos(ticks * self.tb.0 / self.tb.1)
-    }
-
     fn timer_masked(&self) -> bool {
         let mut masked = false;
         ok("get_vtimer_mask", unsafe { ffi::hv_vcpu_get_vtimer_mask(self.vcpu, &mut masked) });
@@ -180,16 +177,74 @@ impl Backend for Hvf {
     }
 
     fn run(&mut self) -> Exit {
+        self.pending = None;
         ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
         let exit = unsafe { &*self.exit };
         match exit.reason {
             ffi::EXIT_CANCELED => Exit::Canceled,
             ffi::EXIT_VTIMER_ACTIVATED => Exit::TimerFired,
-            ffi::EXIT_EXCEPTION => Exit::Exception {
-                syndrome: exit.exception.syndrome,
-                ipa: exit.exception.physical_address,
-            },
-            r => Exit::Other(r),
+            ffi::EXIT_EXCEPTION => self.decode(exit.exception.syndrome, exit.exception.physical_address),
+            r => Exit::Error(format!("unexpected exit reason {r}")),
+        }
+    }
+
+    fn complete(&mut self, value: u64) {
+        if let Some(p) = self.pending.take() {
+            if p.read && p.rt != 31 {
+                self.set_reg(REG_X0 + p.rt, value & p.mask);
+            }
+            self.step();
+        }
+    }
+}
+
+impl Hvf {
+    fn step(&mut self) {
+        let pc = self.reg(REG_PC);
+        self.set_reg(REG_PC, pc + 4);
+    }
+
+    fn source(&self, rt: u32) -> u64 {
+        if rt == 31 { 0 } else { self.reg(REG_X0 + rt) }
+    }
+
+    fn decode(&mut self, syndrome: u64, addr: u64) -> Exit {
+        match (syndrome >> 26) & 0x3f {
+            EC_WFX => {
+                self.step();
+                if syndrome & 1 == 0 { Exit::Idle } else { Exit::Canceled }
+            }
+            EC_HVC64 => Exit::Hypercall,
+            EC_SYSREG => {
+                let read = syndrome & 1 == 1;
+                let rt = ((syndrome >> 5) & 0x1f) as u32;
+                let reg = SysRegAccess {
+                    op0: (syndrome >> 20) & 3,
+                    op2: (syndrome >> 17) & 7,
+                    op1: (syndrome >> 14) & 7,
+                    crn: (syndrome >> 10) & 0xf,
+                    crm: (syndrome >> 1) & 0xf,
+                };
+                let write = (!read).then(|| self.source(rt));
+                self.pending = Some(Pending { rt, read, mask: u64::MAX });
+                Exit::SysReg { reg, write }
+            }
+            EC_DABT_LOWER => {
+                if syndrome & (1 << 24) == 0 {
+                    return Exit::Error(format!("MMIO at 0x{addr:x} without a valid syndrome"));
+                }
+                let rt = ((syndrome >> 16) & 0x1f) as u32;
+                let read = syndrome & (1 << 6) == 0;
+                let size = 1u64 << ((syndrome >> 22) & 3);
+                let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+                let write = (!read).then(|| self.source(rt) & mask);
+                self.pending = Some(Pending { rt, read, mask });
+                Exit::Mmio { addr, size, write }
+            }
+            ec => Exit::Error(format!(
+                "unhandled exception ec=0x{ec:x} syndrome=0x{syndrome:x} pc=0x{:x}",
+                self.reg(REG_PC)
+            )),
         }
     }
 }
