@@ -18,3 +18,5 @@ GLIMPSE_READY_LIMIT_MS=50 target/release/linux worlds target/snap-warm jump 100 
 target/release/linux worlds target/snap-warm real 2 run 2>/dev/null | grep -E "^worlds|^  |FAIL"
 echo "== mutation run"
 sh mutate.sh 2>&1 | grep -E "^==|SURVIVED|mutation score|^clean"
+echo "== cases"
+sh cases.sh

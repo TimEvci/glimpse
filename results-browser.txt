@@ -1,88 +1,45 @@
 == cold boot, real clock
-host    2775.7 ms | guest       2.464 s | [    2.405874] glimpse-init: browser ready
-host    4825.2 ms | guest       4.514 s | [    4.455049] glimpse-init: browser animation_2000 2019.9
-host    4826.5 ms | guest       4.515 s | [    4.456389] glimpse-init: browser animation_2000 2021.9
-host    5884.0 ms | guest       5.573 s | [    5.513997] glimpse-init: browser timeouts_10x100 1057.0
-host    5889.2 ms | guest       5.578 s | [    5.519188] glimpse-init: browser timeouts_10x100 1061.0
-host    6393.6 ms | guest       6.082 s | [    6.019627] glimpse-init: browser transition_500 503.3
-host    6396.5 ms | guest       6.085 s | [    6.026583] glimpse-init: browser SHOT end
-host    6438.7 ms | guest       6.127 s | [    6.068831] glimpse-init: browser transition_500 504.9
-host    6438.9 ms | guest       6.128 s | [    6.069071] glimpse-init: browser SHOT end
-host    8428.1 ms | guest       8.117 s | [    8.058141] glimpse-init: browser raf_120_frames 1989.3
-host    9432.2 ms | guest       9.121 s | [    9.062175] glimpse-init: browser mid_time 999.942
-host    9432.7 ms | guest       9.121 s | [    9.062765] glimpse-init: browser SHOT mid_raw
-host    9469.3 ms | guest       9.158 s | [    9.099422] glimpse-init: browser SHOT mid_set
-host    9510.8 ms | guest       9.199 s | [    9.140931] glimpse-init: browser DETAIL timeouts_10x100 1057.0
-host    9511.1 ms | guest       9.200 s | [    9.141170] glimpse-init: browser DETAIL timeouts_10x100 1061.0
-host    9511.3 ms | guest       9.200 s | [    9.141408] glimpse-init: browser VERDICT fail timeouts_10x100,timeouts_10x100
-host    9511.5 ms | guest       9.200 s | [    9.141693] glimpse-init: browser DONE 6733.3
-  browser launch and journey, guest saw 6963.799 ms
-boot clock=real ready=2565.8 ms total=9529.6 ms exits=10436 jumps=0 skipped=0.000 s
+host    2634.6 ms | guest       2.448 s | [    2.368495] glimpse-init: browser ready
+host    4672.2 ms | guest       4.485 s | [    4.405548] glimpse-init: browser animation_2000 2033.3
+host    4673.2 ms | guest       4.486 s | [    4.406861] glimpse-init: browser animation_2000 2001.2
+host    5696.5 ms | guest       5.510 s | [    5.429653] glimpse-init: browser timeouts_10x100 1022.7
+host    5700.4 ms | guest       5.513 s | [    5.433934] glimpse-init: browser timeouts_10x100 1026.3
+host    6205.5 ms | guest       6.019 s | [    5.939103] glimpse-init: browser transition_500 507.2
+host    6206.4 ms | guest       6.020 s | [    5.940137] glimpse-init: browser SHOT end
+host    6268.2 ms | guest       6.081 s | [    6.001845] glimpse-init: browser transition_500 506.1
+host    6268.5 ms | guest       6.082 s | [    6.002205] glimpse-init: browser SHOT end
+host    8254.1 ms | guest       8.067 s | [    7.987261] glimpse-init: browser raf_120_frames 1985.4
+host    9257.3 ms | guest       9.070 s | [    8.990517] glimpse-init: browser mid_time 999.973
+host    9257.9 ms | guest       9.071 s | [    8.991589] glimpse-init: browser SHOT mid_raw
+host    9294.8 ms | guest       9.108 s | [    9.028598] glimpse-init: browser SHOT mid_set
+host    9345.3 ms | guest       9.158 s | [    9.079177] glimpse-init: browser VERDICT pass
+host    9345.5 ms | guest       9.159 s | [    9.079334] glimpse-init: browser DONE 6706.6
+  browser launch and journey, guest saw 6910.977 ms
+boot clock=real ready=2456.6 ms total=9367.7 ms exits=9956 jumps=0 skipped=0.000 s
 == cold boot, clock jump, snapshot at ready
-snapshot: 44423 of 131072 memory chunks are non-zero (694 MB)
-snapshot: wrote target/snap-browser in 792.0 ms
-host    1720.6 ms | guest       3.250 s | [    3.189535] glimpse-init: browser ready
-host    1738.7 ms | guest       5.295 s | [    5.234470] glimpse-init: browser animation_2000 2016.8
-host    1739.0 ms | guest       5.295 s | [    5.234782] glimpse-init: browser animation_2000 2017.1
-host    1741.0 ms | guest       6.296 s | [    6.235421] glimpse-init: browser timeouts_10x100 1000.7
-host    1741.6 ms | guest       6.296 s | [    6.236048] glimpse-init: browser timeouts_10x100 1001.0
-host    1747.1 ms | guest       6.795 s | [    6.734405] glimpse-init: browser transition_500 498.2
-host    1747.2 ms | guest       6.795 s | [    6.734576] glimpse-init: browser SHOT end
-host    1753.9 ms | guest       6.834 s | [    6.773143] glimpse-init: browser transition_500 497.9
-host    1754.1 ms | guest       6.834 s | [    6.773319] glimpse-init: browser SHOT end
-host    1768.5 ms | guest       8.794 s | [    8.733855] glimpse-init: browser raf_120_frames 1960.7
-host    1774.4 ms | guest       9.795 s | [    9.734399] glimpse-init: browser mid_time 999.975
-host    1774.6 ms | guest       9.795 s | [    9.734616] glimpse-init: browser SHOT mid_raw
-host    1779.9 ms | guest       9.832 s | [    9.771849] glimpse-init: browser SHOT mid_set
-host    1785.6 ms | guest       9.882 s | [    9.821891] glimpse-init: browser VERDICT pass
-host    1785.8 ms | guest       9.882 s | [    9.822040] glimpse-init: browser DONE 6630.5
-  browser launch and journey, guest saw 6839.561 ms
-boot clock=jump ready=1522.2 ms total=1790.0 ms exits=10019 jumps=1031 skipped=8.534 s
+snapshot: 44438 of 131072 memory chunks are non-zero (694 MB)
+snapshot: wrote target/snap-browser in 752.3 ms
+host    1297.2 ms | guest       3.110 s | [    3.064415] glimpse-init: browser ready
+host    1313.5 ms | guest       5.129 s | [    5.083624] glimpse-init: browser animation_2000 2016.0
+host    1313.8 ms | guest       5.130 s | [    5.083911] glimpse-init: browser animation_2000 1983.6
+host    1315.6 ms | guest       6.130 s | [    6.084507] glimpse-init: browser timeouts_10x100 1000.6
+host    1316.1 ms | guest       6.131 s | [    6.084966] glimpse-init: browser timeouts_10x100 1000.9
+host    1321.2 ms | guest       6.646 s | [    6.600171] glimpse-init: browser transition_500 515.5
+host    1321.4 ms | guest       6.646 s | [    6.600461] glimpse-init: browser SHOT end
+host    1327.5 ms | guest       6.684 s | [    6.638615] glimpse-init: browser transition_500 515.4
+host    1327.7 ms | guest       6.684 s | [    6.638782] glimpse-init: browser SHOT end
+host    1341.9 ms | guest       8.646 s | [    8.600059] glimpse-init: browser raf_120_frames 1961.5
+host    1347.9 ms | guest       9.646 s | [    9.600518] glimpse-init: browser mid_time 1000.007
+host    1348.1 ms | guest       9.646 s | [    9.600735] glimpse-init: browser SHOT mid_raw
+host    1353.3 ms | guest       9.684 s | [    9.637891] glimpse-init: browser SHOT mid_set
+host    1358.4 ms | guest       9.733 s | [    9.687737] glimpse-init: browser DETAIL animation_2000 1983.6
+host    1358.6 ms | guest       9.734 s | [    9.687925] glimpse-init: browser VERDICT fail animation_2000
+host    1358.7 ms | guest       9.734 s | [    9.688115] glimpse-init: browser DONE 6618.7
+  browser launch and journey, guest saw 6764.035 ms
+boot clock=jump ready=1160.8 ms total=1362.8 ms exits=10212 jumps=1032 skipped=8.530 s
 == worlds from snapshot
-  browser launch and journey, guest saw 6819.437 ms
-worlds n=5 clock=jump process_setup=4.8 ms restore_median=6.690 ms ready_median=6.917 ms ready_max=7.493 ms world_total_median=242.9 ms all=1223.7 ms
-  browser launch and journey, guest saw 6912.476 ms
-worlds n=2 clock=real process_setup=1.6 ms restore_median=6.652 ms ready_median=6.863 ms ready_max=6.863 ms world_total_median=6913.1 ms all=13800.6 ms
-== warm snapshot: browser started and page loaded
-host     796.5 ms | guest       2.423 s | [    2.373235] glimpse-init: browser ready
-snapshot: 47786 of 131072 memory chunks are non-zero (746 MB)
-snapshot: wrote target/snap-warm in 954.8 ms
-host    1772.1 ms | guest       7.400 s | [    7.350647] glimpse-init: browser animation_2000 2016.7
-host    1774.4 ms | guest       8.401 s | [    8.351703] glimpse-init: browser timeouts_10x100 1000.6
-host    1781.2 ms | guest       8.900 s | [    8.850503] glimpse-init: browser transition_500 498.5
-host    1781.5 ms | guest       8.900 s | [    8.850835] glimpse-init: browser SHOT end
-host    1797.2 ms | guest      10.900 s | [   10.850273] glimpse-init: browser raf_120_frames 1960.7
-host    1804.0 ms | guest      11.900 s | [   11.851003] glimpse-init: browser mid_time 999.928
-host    1804.2 ms | guest      11.901 s | [   11.851173] glimpse-init: browser SHOT mid_raw
-host    1811.0 ms | guest      11.939 s | [   11.889524] glimpse-init: browser SHOT mid_set
-host    1817.0 ms | guest      11.988 s | [   11.938666] glimpse-init: browser VERDICT pass
-host    1817.2 ms | guest      11.988 s | [   11.938827] glimpse-init: browser DONE 6609.2
-  browser launch, guest saw 2174.924 ms
-  browser journey, guest saw 6610.162 ms
-boot clock=jump ready=622.0 ms total=1817.2 ms exits=9151 jumps=1033 skipped=10.508 s
-== 100 warm worlds: verdict and screenshot consistency
-worlds n=100 clock=jump process_setup=5.6 ms restore_median=4.678 ms ready_median=5.090 ms ready_max=6.862 ms world_total_median=65.4 ms all=6652.9 ms
-value across worlds                 | distinct | most common (count)
-DONE                                |       12 | 6610.8 (34)
-browser VERDICT                     |        1 | pass (100)
-browser animation_2000              |        4 | 2016.6 (51)
-browser mid_time                    |        1 | 999.950 (100)
-browser raf_120_frames              |       14 | 1960.1 (37)
-browser timeouts_10x100             |        2 | 1000.7 (88)
-browser transition_500              |        5 | 498.3 (78)
-shot end                            |        1 | d7ca99803630f7a4 (100)
-shot mid_raw                        |        1 | aed142be9fbff78d (100)
-shot mid_set                        |        1 | 27e3eb08405f3642 (100)
-stopped: all worlds done
-  browser journey, guest saw 6688.911 ms
-worlds n=2 clock=real process_setup=4.5 ms restore_median=15.522 ms ready_median=16.405 ms ready_max=16.405 ms world_total_median=6703.7 ms all=13397.8 ms
-== mutation run
-== clean run, save baseline
-== clean run against baseline
-== mutant late_animation
-== mutant slow_timer
-== mutant slow_transition
-== mutant wrong_scale
-== mutant shifted_bar
-== mutant dead_button
-mutation score: 6 of 6 killed
+  browser launch and journey, guest saw 6814.469 ms
+worlds n=5 clock=jump process_setup=4.6 ms restore_median=5.366 ms ready_median=5.563 ms ready_max=5.629 ms world_total_median=229.7 ms all=1164.1 ms
+  browser launch and journey, guest saw 6858.339 ms
+worlds n=2 clock=real process_setup=0.9 ms restore_median=14.509 ms ready_median=14.895 ms ready_max=14.895 ms world_total_median=6892.1 ms all=13751.8 ms
+FAIL: browser VERDICT differs between worlds: ["fail animation_2000", "pass"]

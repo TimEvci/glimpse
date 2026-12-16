@@ -33,6 +33,7 @@ const FAILED: u64 = u64::MAX - 1;
 const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
 const RUN: u64 = BROWSER | 2;
+const ACTION: u64 = BROWSER | 3;
 const SETTLE_MS: u64 = 2000;
 const BROWSER_SETTLE_MS: u64 = 2000;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -148,6 +149,10 @@ impl Browser {
         let target = page.rsplit("\"targetId\":\"").next()?.split('"').next()?.to_string();
         let attached = b.call(None, "Target.attachToTarget", &format!("{{\"targetId\":\"{target}\",\"flatten\":true}}"))?;
         b.session = field(&attached, "sessionId")?.to_string();
+        let session = b.session.clone();
+        for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
+            b.call(Some(&session), domain, "{}")?;
+        }
         Some(b)
     }
 
@@ -191,6 +196,182 @@ impl Browser {
         }
     }
 
+    fn eval(&mut self, expr: &str) -> Option<String> {
+        let session = self.session.clone();
+        let params = format!("{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true}}", json_esc(expr));
+        let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+        field(&r, "value").map(str::to_string)
+    }
+
+    fn drain_console(&mut self, kmsg: &mut File) {
+        while let Ok(line) = self.console.try_recv() {
+            let _ = self.console_line(kmsg, &line);
+        }
+    }
+
+    fn console_line(&mut self, kmsg: &mut File, line: &str) -> Option<()> {
+        let rest = line.split(":CONSOLE").nth(1)?;
+        let text = rest.split_once("] \"").map(|x| x.1).unwrap_or(rest);
+        let text = text.rsplit_once("\", source:").map(|x| x.0).unwrap_or(text).to_string();
+        log(kmsg, &format!("console {text}"));
+        if let Some(name) = text.strip_prefix("GLIMPSE SHOT ") {
+            let session = self.session.clone();
+            let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+            let data = field(&png, "data")?;
+            log(kmsg, &format!("obs frame:{name} {:016x}", fnv1a(data.as_bytes())));
+            self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"resume()\"}")?;
+        }
+        Some(())
+    }
+
+    fn wait_event(&mut self, method: &str) -> Option<()> {
+        let want = format!("\"method\":\"{method}\"");
+        loop {
+            let m = self.cdp_in.recv_timeout(TIMEOUT).ok()?;
+            if m.contains(&want) {
+                return Some(());
+            }
+        }
+    }
+
+    fn locate(&mut self, kmsg: &mut File, kind: &str, rest: &str) -> Option<(f64, f64)> {
+        match kind {
+            "verify" => {
+                let id: String = rest.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
+                let v = self.eval(&format!(
+                    "(() => {{ const e = document.querySelector('[data-verify=\"{id}\"]'); \
+                     if (!e) return 'missing ' + [...document.querySelectorAll('[data-verify]')].map(x => x.dataset.verify).join(' '); \
+                     e.scrollIntoView({{block: 'center'}}); const r = e.getBoundingClientRect(); \
+                     return (r.x + r.width / 2) + ',' + (r.y + r.height / 2); }})()"
+                ))?;
+                if let Some(present) = v.strip_prefix("missing ") {
+                    log(kmsg, &format!("missing verify {id} present {present}"));
+                    return None;
+                }
+                let (x, y) = v.split_once(',')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            }
+            "role" => {
+                let (role, name) = rest.split_once(' ')?;
+                let session = self.session.clone();
+                let doc = self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"document\"}")?;
+                let object = field(&doc, "objectId")?.to_string();
+                let q = self.call(
+                    Some(&session),
+                    "Accessibility.queryAXTree",
+                    &format!("{{\"objectId\":\"{object}\",\"role\":\"{}\",\"accessibleName\":\"{}\"}}", json_esc(role), json_esc(name)),
+                )?;
+                let Some(at) = q.find("\"backendDOMNodeId\":") else {
+                    log(kmsg, &format!("missing role {role} name {name}"));
+                    return None;
+                };
+                let id: String = q[at + 19..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                let bm = self.call(Some(&session), "DOM.getBoxModel", &format!("{{\"backendNodeId\":{id}}}"))?;
+                let quad = bm.split("\"content\":[").nth(1)?.split(']').next()?;
+                let v: Vec<f64> = quad.split(',').filter_map(|n| n.parse().ok()).collect();
+                if v.len() < 8 {
+                    return None;
+                }
+                Some(((v[0] + v[2] + v[4] + v[6]) / 4.0, (v[1] + v[3] + v[5] + v[7]) / 4.0))
+            }
+            _ => None,
+        }
+    }
+
+    fn click(&mut self, x: f64, y: f64) -> Option<()> {
+        let session = self.session.clone();
+        for kind in ["mousePressed", "mouseReleased"] {
+            self.call(
+                Some(&session),
+                "Input.dispatchMouseEvent",
+                &format!("{{\"type\":\"{kind}\",\"x\":{x},\"y\":{y},\"button\":\"left\",\"clickCount\":1}}"),
+            )?;
+        }
+        Some(())
+    }
+
+    fn action(&mut self, kmsg: &mut File, line: &str) -> bool {
+        self.try_action(kmsg, line).is_some()
+    }
+
+    fn try_action(&mut self, kmsg: &mut File, line: &str) -> Option<()> {
+        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let session = self.session.clone();
+        match verb {
+            "navigate" => {
+                self.call(Some(&session), "Page.navigate", &format!("{{\"url\":\"{}\"}}", json_esc(rest)))?;
+                self.wait_event("Page.loadEventFired")
+            }
+            "advance" => {
+                let until = Instant::now() + Duration::from_millis(rest.parse().ok()?);
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Some(());
+                    }
+                    let Ok(line) = self.console.recv_timeout(left) else { continue };
+                    self.console_line(kmsg, &line)?;
+                }
+            }
+            "activate" => {
+                let (times, rest) = rest.split_once(' ')?;
+                let (kind, target) = rest.split_once(' ')?;
+                let (x, y) = self.locate(kmsg, kind, target)?;
+                for _ in 0..times.parse::<u32>().ok()? {
+                    self.click(x, y)?;
+                }
+                Some(())
+            }
+            "type" => {
+                let (kind, rest) = rest.split_once(' ')?;
+                let (target, text) = if kind == "verify" {
+                    rest.split_once(' ')?
+                } else {
+                    let (role, more) = rest.split_once(' ')?;
+                    let (name, text) = more.split_once('\t')?;
+                    return self.type_into(kmsg, "role", &format!("{role} {name}"), text);
+                };
+                self.type_into(kmsg, kind, target, text)
+            }
+            "shot" => {
+                let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
+                let data = field(&png, "data")?;
+                log(kmsg, &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())));
+                Some(())
+            }
+            "call" => {
+                let (f, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+                let f: String = f.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                self.eval(&format!("String(window['{f}']('{}'))", js_esc(arg)))?;
+                Some(())
+            }
+            "observe" => {
+                let (what, target) = rest.split_once(' ').unwrap_or((rest, ""));
+                let value = match what {
+                    "text" => self.eval("(() => { let h = 2166136261; for (const c of document.body.innerText) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")?,
+                    "dom" => self.eval("(() => { let h = 2166136261; for (const c of document.body.innerHTML) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")?,
+                    "textof" => {
+                        let id: String = target.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
+                        self.eval(&format!("(() => {{ const e = document.querySelector('[data-verify=\"{id}\"]'); return e ? e.innerText : '<missing>'; }})()"))?
+                    }
+                    _ => return None,
+                };
+                let key = if what == "textof" { format!("textof:{target}") } else { what.to_string() };
+                log(kmsg, &format!("obs {key} {value}"));
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn type_into(&mut self, kmsg: &mut File, kind: &str, target: &str, text: &str) -> Option<()> {
+        let (x, y) = self.locate(kmsg, kind, target)?;
+        self.click(x, y)?;
+        let session = self.session.clone();
+        self.call(Some(&session), "Input.insertText", &format!("{{\"text\":\"{}\"}}", json_esc(text)))?;
+        Some(())
+    }
+
     fn run(&mut self, kmsg: &mut File, mutant: &str) -> Option<()> {
         let session = self.session.clone();
         let expr = format!("{{\"expression\":\"start('{mutant}')\"}}");
@@ -211,11 +392,35 @@ fn read_arg(cmd: *mut u64) -> String {
             if b == 0 {
                 return String::from_utf8_lossy(&bytes).into_owned();
             }
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                bytes.push(b);
-            }
+            bytes.push(b);
         }
     }
+}
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn js_esc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn timed(f: impl FnOnce() -> bool) -> u64 {
@@ -262,8 +467,19 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(BROWSER_SETTLE_MS));
                 browser.is_some()
             }),
+            ACTION => {
+                let line = read_arg(cmd);
+                timed(|| browser.as_mut().is_some_and(|b| {
+                    let ok = b.action(&mut kmsg, &line);
+                    if !ok {
+                        log(&mut kmsg, &format!("error action failed: {line}"));
+                    }
+                    b.drain_console(&mut kmsg);
+                    ok
+                }))
+            }
             RUN => {
-                let mutant = read_arg(cmd);
+                let mutant: String = read_arg(cmd).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
                 if !mutant.is_empty() {
                     log(&mut kmsg, &format!("mutant {mutant}"));
                 }

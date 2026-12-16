@@ -1,0 +1,25 @@
+{
+  "case": "pay-double-click-fixed",
+  "world": { "snapshot": "target/snap-warm" },
+  "seed": 4417,
+  "actions": [
+    { "do": "navigate", "url": "file:///pay.html?fixed" },
+    { "do": "type", "target": { "verify": "checkout.card" }, "text": "4242424242424242" }
+  ],
+  "forks": {
+    "once": [
+      { "do": "activate", "target": { "role": "button", "name": "Pay €42" } },
+      { "do": "advance", "ms": 1000 }
+    ],
+    "twice": [
+      { "do": "activate", "target": { "role": "button", "name": "Pay €42" }, "times": 2 },
+      { "do": "advance", "ms": 1000 }
+    ]
+  },
+  "properties": [
+    { "same": ["once", "twice"], "on": ["text", "dom", "frame:final"] },
+    { "text": { "verify": "checkout.status" }, "is": "Charged 1 time" },
+    { "absent": "4242424242424242", "in": ["console"] },
+    { "budget": "host_ms", "max": 500 }
+  ]
+}

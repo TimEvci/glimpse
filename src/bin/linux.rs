@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 mod gic;
 #[path = "../sysregs.rs"]
 mod sysregs;
+#[path = "../json.rs"]
+mod json;
+#[path = "../sha256.rs"]
+mod sha256;
+#[path = "../case.rs"]
+mod case;
 
 #[allow(non_camel_case_types)]
 mod hv {
@@ -100,6 +106,7 @@ const DONE: u64 = u64::MAX;
 const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
 const RUN: u64 = BROWSER | 2;
+const ACTION: u64 = BROWSER | 3;
 const FAILED: u64 = u64::MAX - 1;
 const CHUNK: usize = 0x4000;
 const PROT_RW: i32 = 0x1 | 0x2;
@@ -756,6 +763,16 @@ impl Vm {
         state.push(gic.len() as u64);
         state.extend(gic);
         let bytes: Vec<u8> = state.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut world = sha256::Sha256::new();
+        world.update(&bytes);
+        for (k, chunk) in ram.chunks(CHUNK).enumerate() {
+            let words: &[u64] = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast(), CHUNK / 8) };
+            if words.iter().any(|&w| w != 0) {
+                let h = words.iter().fold(k as u64 ^ 0x9e37_79b9_7f4a_7c15, |h, &w| (h ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29));
+                world.update(&h.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex())).expect("world.txt");
         std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
         println!(
             "snapshot: {} of {} memory chunks are non-zero ({} MB)",
@@ -1077,10 +1094,183 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("boot") if args.len() >= 5 => boot(&args[2..]),
         Some("worlds") if args.len() >= 5 => worlds(&args[2..]),
+        Some("case") if args.len() >= 4 && args[2] == "run" => case_run(&args[3..]),
         _ => {
             eprintln!("usage: linux boot <kernel> <initrd> <jump|real> [--snapshot DIR] [ms ...]");
             eprintln!("       linux worlds <DIR> <jump|real> <count> [ms ...]");
+            eprintln!("       linux case run <case.json> [--no-cache]");
             ExitCode::from(2)
         }
     }
+}
+
+struct Branch {
+    obs: std::collections::BTreeMap<String, String>,
+    console: Vec<String>,
+    errors: Vec<String>,
+    exits: u64,
+    wakes: u64,
+    guest_ms: f64,
+    host_ms: f64,
+    memory_hits: std::collections::BTreeMap<String, usize>,
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let first = needle[0];
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(p) = hay[i..].iter().position(|&b| b == first) {
+        let at = i + p;
+        if hay[at..].starts_with(needle) {
+            n += 1;
+        }
+        i = at + 1;
+        if i + needle.len() > hay.len() {
+            break;
+        }
+    }
+    n
+}
+
+fn case_run(args: &[String]) -> ExitCode {
+    let path = &args[0];
+    let no_cache = args.iter().any(|a| a == "--no-cache");
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("invalid case {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed = match json::Json::parse(&text) {
+        Ok(j) => j,
+        Err(e) => {
+            println!("invalid case {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let c = match case::Case::from_json(&parsed) {
+        Ok(c) => c,
+        Err(errors) => {
+            println!("invalid case {path}:");
+            for e in errors {
+                println!("  {e}");
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let case_hash = sha256::hex(parsed.canonical().as_bytes());
+    let dir = PathBuf::from(&c.snapshot);
+    let world_hash = std::fs::read_to_string(dir.join("world.txt")).unwrap_or_default().trim().to_string();
+    if world_hash.is_empty() {
+        println!("invalid case {path}: snapshot {} has no world.txt", dir.display());
+        return ExitCode::from(2);
+    }
+    if let Some(pin) = &c.world_hash
+        && *pin != world_hash
+    {
+        println!("world changed: case pins {pin}, snapshot is {world_hash}");
+        return ExitCode::FAILURE;
+    }
+    let key = format!("{}-{}", &case_hash[..16], &world_hash[7..23]);
+    let cache = PathBuf::from("target/results").join(format!("{key}.txt"));
+    if !no_cache && let Ok(prev) = std::fs::read_to_string(&cache) {
+        print!("{prev}");
+        println!("(cached: {})", cache.display());
+        return if prev.contains("\nverdict pass") { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+
+    let process_start = Instant::now();
+    ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
+    let (cpu, gic) = read_state(&dir);
+    let mut vm = Vm::new(map_snapshot(&dir), Clock::Jump, process_start);
+    vm.quiet = true;
+
+    let mut branches: Vec<(String, Branch)> = Vec::new();
+    for (i, (name, lines)) in c.branch_lines().into_iter().enumerate() {
+        let t0 = Instant::now();
+        if i > 0 {
+            unsafe {
+                ok("hv_vm_unmap", hv::hv_vm_unmap(RAM_BASE, RAM_SIZE));
+                hv::munmap(vm.ram.cast(), RAM_SIZE);
+            }
+            vm.ram = map_snapshot(&dir);
+            ok("hv_vm_map", unsafe { hv::hv_vm_map(vm.ram as *mut c_void, RAM_BASE, RAM_SIZE, hv::MEMORY_RWX) });
+        }
+        vm.set_cpu_state(&cpu);
+        vm.gic = gic::Gic::load(&gic.save());
+        vm.commands = lines.iter().map(|l| (ACTION, l.clone())).collect();
+        vm.results.clear();
+        vm.captured.clear();
+        vm.done = false;
+        vm.stats = Stats::default();
+        let result = vm.run();
+        let mut b = Branch {
+            obs: Default::default(),
+            console: Vec::new(),
+            errors: Vec::new(),
+            exits: vm.stats.exits,
+            wakes: vm.stats.jumps,
+            guest_ms: vm.results.iter().filter(|r| r.1 != FAILED).map(|r| r.1 as f64 / 1e6).sum(),
+            host_ms: t0.elapsed().as_secs_f64() * 1e3,
+            memory_hits: Default::default(),
+        };
+        if let Err(e) = result {
+            b.errors.push(e);
+        }
+        if vm.results.len() != lines.len() {
+            b.errors.push(format!("{} of {} actions ran", vm.results.len(), lines.len()));
+        }
+        for (line, r) in lines.iter().zip(&vm.results) {
+            if r.1 == FAILED {
+                b.errors.push(format!("action failed: {line}"));
+            }
+        }
+        for l in &vm.captured {
+            if let Some(rest) = l.strip_prefix("obs ") {
+                let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                b.obs.insert(k.to_string(), v.to_string());
+            } else if let Some(rest) = l.strip_prefix("console ") {
+                b.console.push(rest.to_string());
+            } else if l.starts_with("missing ") || l.starts_with("error ") {
+                b.errors.push(l.clone());
+            }
+        }
+        let ram = unsafe { std::slice::from_raw_parts(vm.ram, RAM_SIZE) };
+        for needle in c.memory_needles(&name) {
+            let latin1 = count(ram, needle.as_bytes());
+            let utf16: Vec<u8> = needle.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            b.memory_hits.insert(needle.clone(), latin1 + count(ram, &utf16));
+        }
+        branches.push((name, b));
+    }
+
+    let mut report = String::new();
+    report.push_str(&format!("case {} sha256:{}\n", c.name, case_hash));
+    report.push_str(&format!("world {} {}\n", c.snapshot, world_hash));
+    report.push_str(&format!("seed {} (recorded; not yet applied to snapshot worlds)\n", c.seed));
+    for (name, b) in &branches {
+        report.push_str(&format!(
+            "branch {name}: host {:.1} ms, guest {:.1} ms, exits {}, wakes {}\n",
+            b.host_ms, b.guest_ms, b.exits, b.wakes
+        ));
+        for e in &b.errors {
+            report.push_str(&format!("  error: {e}\n"));
+        }
+    }
+    let mut pass = branches.iter().all(|(_, b)| b.errors.is_empty());
+    for p in &c.properties {
+        let (ok, line) = p.check(&branches.iter().map(|(n, b)| (n.as_str(), b)).collect::<Vec<_>>());
+        pass &= ok;
+        report.push_str(&format!("{} {line}\n", if ok { "PASS" } else { "FAIL" }));
+    }
+    report.push_str(&format!("verdict {}\n", if pass { "pass" } else { "fail" }));
+    print!("{report}");
+    println!("ran in {:.1} ms", process_start.elapsed().as_secs_f64() * 1e3);
+    let _ = std::fs::create_dir_all("target/results");
+    let _ = std::fs::write(&cache, &report);
+    if pass { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

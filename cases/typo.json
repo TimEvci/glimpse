@@ -1,0 +1,13 @@
+{
+  "case": "typo",
+  "world": { "snapshot": "target/snap-warm" },
+  "actions": [
+    { "do": "navigate", "url": "file:///pay.html" },
+    { "do": "clik", "target": { "verify": "checkout.pay" } },
+    { "do": "activate", "target": { "css": "#pay" } }
+  ],
+  "properties": [
+    { "same": ["main"], "on": ["text", "pixels"] },
+    { "budget": "exitz", "max": 10 }
+  ]
+}

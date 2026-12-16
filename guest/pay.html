@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Checkout</title>
+<style>body { font: 16px sans-serif; margin: 20px; } button { font-size: 16px; }</style>
+<label>Card number <input id="card" data-verify="checkout.card" autocomplete="off"></label>
+<button id="pay" data-verify="checkout.pay">Pay €42</button>
+<p id="status" data-verify="checkout.status">Not charged</p>
+<script>
+const fixed = location.search.includes("fixed");
+let charges = 0;
+const pay = document.getElementById("pay");
+const status = document.getElementById("status");
+pay.addEventListener("click", () => {
+  const card = document.getElementById("card").value;
+  if (fixed) {
+    pay.disabled = true;
+    document.getElementById("card").value = "";
+  } else {
+    console.log("charging card " + card);
+  }
+  setTimeout(() => {
+    charges++;
+    status.textContent = "Charged " + charges + (charges === 1 ? " time" : " times");
+  }, 300);
+});
+</script>

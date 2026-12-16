@@ -1,0 +1,13 @@
+{
+  "case": "journey-MUTANT",
+  "world": { "snapshot": "target/snap-warm" },
+  "seed": 4417,
+  "actions": [
+    { "do": "call", "fn": "start", "arg": "MUTANT" },
+    { "do": "advance", "ms": 8000 }
+  ],
+  "properties": [
+    { "logged": "GLIMPSE VERDICT pass" },
+    { "frame": "final", "is": "GOLDEN" }
+  ]
+}
