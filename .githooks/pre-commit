@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then
+  echo "FAIL: Hypervisor.framework details outside src/hvf.rs"
+  exit 1
+fi
+
+staged_rs=$(git diff --cached --name-only --diff-filter=ACM -- '*.rs')
+if [ -n "$staged_rs" ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    cargo fmt --check
+  else
+    TC="$(cd .. && pwd)/.toolchain"
+    export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
+    "$CARGO_HOME/bin/cargo" fmt --check
+  fi
+fi
