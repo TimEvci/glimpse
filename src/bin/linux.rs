@@ -343,8 +343,9 @@ struct Vm {
     line: Vec<u8>,
     stats: Stats,
     gic: gic::Gic,
-    commands: VecDeque<u64>,
+    commands: VecDeque<(u64, String)>,
     current: u64,
+    arg: Vec<u8>,
     results: Vec<(u64, u64)>,
     snapshot_to: Option<PathBuf>,
     ready_at: Option<Duration>,
@@ -389,6 +390,7 @@ impl Vm {
             gic: gic::Gic::new(),
             commands: VecDeque::new(),
             current: 0,
+            arg: Vec::new(),
             results: Vec::new(),
             snapshot_to: None,
             ready_at: None,
@@ -481,6 +483,13 @@ impl Vm {
     }
 
     fn dev_read(&mut self, off: u64) -> u64 {
+        if off == 0x10 {
+            let mut word = [0u8; 8];
+            let n = self.arg.len().min(8);
+            word[..n].copy_from_slice(&self.arg[..n]);
+            self.arg.drain(..n);
+            return u64::from_le_bytes(word);
+        }
         if off != 0 {
             return 0;
         }
@@ -499,9 +508,10 @@ impl Vm {
             }
         }
         match self.commands.pop_front() {
-            Some(ms) => {
-                self.current = ms;
-                ms
+            Some((c, arg)) => {
+                self.current = c;
+                self.arg = arg.into_bytes();
+                c
             }
             None => {
                 self.done = true;
@@ -809,13 +819,15 @@ fn check(clock: Clock, results: &[(u64, u64)], failures: &mut Vec<String>) {
     }
 }
 
-fn parse_cmd(a: &str) -> u64 {
-    match a {
+fn parse_cmd(a: &str) -> (u64, String) {
+    let (name, arg) = a.split_once(':').unwrap_or((a, ""));
+    let c = match name {
         "browser" => BROWSER,
         "launch" => LAUNCH,
         "run" => RUN,
-        _ => a.parse().expect("sleep ms, 'browser', 'launch' or 'run'"),
-    }
+        _ => name.parse().expect("sleep ms, 'browser', 'launch' or 'run[:mutant]'"),
+    };
+    (c, arg.to_string())
 }
 
 fn cmd_name(c: u64) -> &'static str {
@@ -860,7 +872,7 @@ fn boot(args: &[String]) -> ExitCode {
         snapshot_after = rest[1].parse().expect("--after count");
         rest = &rest[2..];
     }
-    let commands: VecDeque<u64> = rest.iter().map(|a| parse_cmd(a)).collect();
+    let commands: VecDeque<(u64, String)> = rest.iter().map(|a| parse_cmd(a)).collect();
     let seed = 4417;
 
     let started = Instant::now();
@@ -910,7 +922,13 @@ fn worlds(args: &[String]) -> ExitCode {
     let dir = PathBuf::from(&args[0]);
     let clock = parse_clock(&args[1]);
     let n: usize = args[2].parse().expect("world count");
-    let commands: VecDeque<u64> = args[3..].iter().map(|a| parse_cmd(a)).collect();
+    let mut rest = &args[3..];
+    let mut baseline: Option<(bool, PathBuf)> = None;
+    if let Some(flag @ ("--baseline" | "--save-baseline")) = rest.first().map(String::as_str) {
+        baseline = Some((flag == "--save-baseline", PathBuf::from(&rest[1])));
+        rest = &rest[2..];
+    }
+    let commands: VecDeque<(u64, String)> = rest.iter().map(|a| parse_cmd(a)).collect();
 
     let process_start = Instant::now();
     ok("hv_vm_create", unsafe { hv::hv_vm_create(std::ptr::null_mut()) });
@@ -956,14 +974,14 @@ fn worlds(args: &[String]) -> ExitCode {
             failures.push(format!("world {w}: {e}"));
             break;
         }
-        if vm.results.len() != commands.len() {
+        if vm.results.len() != commands.len() || vm.results.iter().any(|r| r.1 == FAILED) {
             failures.push(format!("world {w}: {} of {} commands ran", vm.results.len(), commands.len()));
         }
         check(clock, &vm.results, &mut failures);
         for line in &vm.captured {
             let mut parts = line.splitn(3, ' ');
             let (kind, key, value) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if kind == "browser" && (key == "ready" || key.starts_with("SHOT")) || kind == "chromium:" {
+            if kind == "browser" && (key == "ready" || key.starts_with("SHOT")) || kind == "chromium:" || kind == "mutant" {
                 continue;
             }
             let key = if key == "DONE" { "DONE".to_string() } else { format!("{kind} {key}") };
@@ -1005,6 +1023,27 @@ fn worlds(args: &[String]) -> ExitCode {
                 Some(v) if v.len() == 1 && (key != "browser VERDICT" || v.contains_key("pass")) => {}
                 Some(v) => failures.push(format!("{key}: {} distinct values {:?}", v.len(), v.keys().collect::<Vec<_>>())),
                 None => {}
+            }
+        }
+    }
+    if let Some((save, path)) = &baseline {
+        let keys = ["browser VERDICT", "shot end", "shot mid_raw", "shot mid_set"];
+        let top = |k: &str| seen.get(k).and_then(|v| v.iter().max_by_key(|e| e.1)).map(|e| e.0.clone());
+        if *save {
+            let text: String = keys
+                .iter()
+                .map(|k| format!("{k}\t{}\n", top(k).unwrap_or_default()))
+                .collect();
+            std::fs::write(path, text).expect("write baseline");
+            println!("baseline saved to {}", path.display());
+        } else {
+            for line in std::fs::read_to_string(path).expect("read baseline").lines() {
+                let (k, want) = line.split_once('\t').unwrap();
+                match top(k) {
+                    Some(got) if got == want => println!("baseline {k}: same"),
+                    Some(got) => failures.push(format!("{k} differs from baseline: {got} instead of {want}")),
+                    None => failures.push(format!("{k} missing (baseline {want})")),
+                }
             }
         }
     }

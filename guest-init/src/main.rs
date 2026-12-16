@@ -191,15 +191,31 @@ impl Browser {
         }
     }
 
-    fn run(&mut self, kmsg: &mut File) -> Option<()> {
+    fn run(&mut self, kmsg: &mut File, mutant: &str) -> Option<()> {
         let session = self.session.clone();
-        self.call(Some(&session), "Runtime.evaluate", "{\"expression\":\"start()\"}")?;
+        let expr = format!("{{\"expression\":\"start('{mutant}')\"}}");
+        self.call(Some(&session), "Runtime.evaluate", &expr)?;
         self.wait_console(kmsg, "DONE")
     }
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn read_arg(cmd: *mut u64) -> String {
+    let mut bytes = Vec::new();
+    loop {
+        let word = unsafe { cmd.add(2).read_volatile() }.to_le_bytes();
+        for b in word {
+            if b == 0 {
+                return String::from_utf8_lossy(&bytes).into_owned();
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                bytes.push(b);
+            }
+        }
+    }
 }
 
 fn timed(f: impl FnOnce() -> bool) -> u64 {
@@ -234,7 +250,7 @@ fn main() {
         let r = match c {
             BROWSER => timed(|| {
                 let ok = Browser::launch(&mut kmsg, "file:///journey.html").is_some_and(|mut b| {
-                    let ok = b.run(&mut kmsg).is_some();
+                    let ok = b.run(&mut kmsg, "").is_some();
                     let _ = b.child.kill();
                     let _ = b.child.wait();
                     ok
@@ -246,7 +262,13 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(BROWSER_SETTLE_MS));
                 browser.is_some()
             }),
-            RUN => timed(|| browser.as_mut().is_some_and(|b| b.run(&mut kmsg).is_some())),
+            RUN => {
+                let mutant = read_arg(cmd);
+                if !mutant.is_empty() {
+                    log(&mut kmsg, &format!("mutant {mutant}"));
+                }
+                timed(|| browser.as_mut().is_some_and(|b| b.run(&mut kmsg, &mutant).is_some()))
+            }
             ms => timed(|| {
                 std::thread::sleep(Duration::from_millis(ms));
                 true

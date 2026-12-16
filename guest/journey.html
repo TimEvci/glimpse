@@ -10,6 +10,8 @@ body { margin: 0; background: white; }
 <div id="bar"></div>
 <script>
 let t0 = performance.now();
+let mutant = "";
+const bug = (name) => mutant === name;
 const log = (m) => console.log("GLIMPSE " + m);
 const box = document.getElementById("box");
 const bar = document.getElementById("bar");
@@ -26,6 +28,7 @@ function animation() {
     expect("animation_2000", d >= 2000 && d < 2100, d.toFixed(1));
     timers();
   }, { once: true });
+  if (bug("late_animation")) box.style.animationDuration = "2.2s";
   box.classList.add("anim");
 }
 
@@ -33,7 +36,7 @@ function timers() {
   const s = performance.now();
   let n = 0;
   (function tick() {
-    if (++n <= 10) return setTimeout(tick, 100);
+    if (++n <= 10) return setTimeout(tick, bug("slow_timer") ? 105 : 100);
     const d = since(s);
     log("timeouts_10x100 " + d.toFixed(1));
     expect("timeouts_10x100", d >= 1000 && d < 1050, d.toFixed(1));
@@ -44,6 +47,7 @@ function timers() {
 function transition() {
   const s = performance.now();
   let late = false;
+  if (bug("slow_transition")) box.style.transitionDuration = "700ms";
   setTimeout(() => { late = true; }, 600);
   box.addEventListener("transitionend", async () => {
     const d = since(s);
@@ -54,7 +58,11 @@ function transition() {
     await shot("end");
     frames();
   }, { once: true });
-  box.addEventListener("click", () => { box.style.transform = "scale(2)"; }, { once: true });
+  if (!bug("dead_button")) {
+    box.addEventListener("click", () => {
+      box.style.transform = bug("wrong_scale") ? "scale(1.5)" : "scale(2)";
+    }, { once: true });
+  }
   box.click();
 }
 
@@ -84,7 +92,9 @@ function midShots() {
   }, 1000);
 }
 
-window.start = () => {
+window.start = (m = "") => {
+  mutant = m;
+  if (bug("shifted_bar")) bar.style.marginTop = "61px";
   t0 = performance.now();
   requestAnimationFrame(() => requestAnimationFrame(animation));
   return "started";
