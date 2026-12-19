@@ -1,0 +1,50 @@
+{
+  "case": "a member does not see settings and is sent back from it",
+  "world": {
+    "snapshot": "target/qs-member",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/dashboard"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "link",
+        "name": "Invoices"
+      }
+    },
+    {
+      "expect": "count",
+      "target": {
+        "role": "link",
+        "name": "Settings"
+      },
+      "is": 0
+    },
+    {
+      "do": "navigate",
+      "url": "/settings"
+    },
+    {
+      "expect": "url",
+      "glob": "**/dashboard?denied=settings"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Only admins can open settings."
+      }
+    }
+  ]
+}

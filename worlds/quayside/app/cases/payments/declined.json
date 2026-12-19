@@ -1,0 +1,65 @@
+{
+  "case": "a declined card shows an error and leaves the button enabled",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/inv_0009"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "combobox",
+        "name": "Test card"
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "option",
+        "name_has": "0002"
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay "
+      }
+    },
+    {
+      "expect": "text",
+      "target": {
+        "attr": "data-slot",
+        "is": "alert"
+      },
+      "contains": "The card was declined"
+    },
+    {
+      "expect": "enabled",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay "
+      }
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    }
+  ]
+}

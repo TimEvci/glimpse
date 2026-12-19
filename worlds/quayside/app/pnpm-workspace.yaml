@@ -1,0 +1,13 @@
+onlyBuiltDependencies:
+  - sharp
+  - unrs-resolver
+  - prisma
+  - "@prisma/engines"
+  - esbuild
+  - embedded-postgres
+  - "@embedded-postgres/darwin-arm64"
+
+supportedArchitectures:
+  os: [current, linux]
+  cpu: [current, arm64]
+  libc: [current, musl]

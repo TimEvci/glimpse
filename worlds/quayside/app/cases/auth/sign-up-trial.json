@@ -1,0 +1,96 @@
+{
+  "case": "a new sign-up starts a 14-day trial",
+  "world": {
+    "snapshot": "target/qs-anon",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/signup"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Your name"
+      },
+      "text": "Nia New"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Team name"
+      },
+      "text": "Gullwing Ferries"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Email"
+      },
+      "text": "nia@gullwing.test"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Password"
+      },
+      "text": "short"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Create account"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Password must have at least 10 characters"
+      }
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Password"
+      },
+      "text": "gullwing-pass-1"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Create account"
+      }
+    },
+    {
+      "expect": "url",
+      "glob": "**/dashboard"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "text",
+      "target": {
+        "attr": "data-trial",
+        "is": "active"
+      },
+      "contains": "Trial: 14 days left"
+    }
+  ]
+}

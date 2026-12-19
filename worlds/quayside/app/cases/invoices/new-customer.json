@@ -1,0 +1,109 @@
+{
+  "case": "a new customer appears in the list",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/customers"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "New customer"
+      }
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Name",
+        "in": {
+          "role": "dialog"
+        }
+      },
+      "text": "Q"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Add customer",
+        "in": {
+          "role": "dialog"
+        }
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Name must have at least 2 characters",
+        "in": {
+          "role": "dialog"
+        }
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Enter a valid email address",
+        "in": {
+          "role": "dialog"
+        }
+      }
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Name",
+        "in": {
+          "role": "dialog"
+        }
+      },
+      "text": "Quillback Charters"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Billing email",
+        "in": {
+          "role": "dialog"
+        }
+      },
+      "text": "ops@quillback.test"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Add customer",
+        "in": {
+          "role": "dialog"
+        }
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Customer Quillback Charters added"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-customer",
+        "is": "Quillback Charters"
+      }
+    }
+  ]
+}

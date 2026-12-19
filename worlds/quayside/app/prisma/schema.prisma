@@ -1,0 +1,188 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Team {
+  id             String     @id @default(cuid())
+  name           String
+  plan           String     @default("trial")
+  trialStartedAt DateTime   @db.Timestamptz(3)
+  logo           Bytes?
+  logoUpdatedAt  DateTime?  @db.Timestamptz(3)
+  invoiceSeq     Int        @default(0)
+  createdAt      DateTime   @default(now()) @db.Timestamptz(3)
+  users          User[]
+  customers      Customer[]
+  invoices       Invoice[]
+  activities     Activity[]
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  image         String?
+  role          String    @default("member")
+  teamId        String?
+  team          Team?     @relation(fields: [teamId], references: [id])
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+  sessions      Session[]
+  accounts      Account[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id
+  expiresAt DateTime @db.Timestamptz(3)
+  token     String   @unique
+  createdAt DateTime @db.Timestamptz(3)
+  updatedAt DateTime @db.Timestamptz(3)
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime? @db.Timestamptz(3)
+  refreshTokenExpiresAt DateTime? @db.Timestamptz(3)
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @db.Timestamptz(3)
+  updatedAt             DateTime  @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+model Customer {
+  id        String    @id @default(cuid())
+  teamId    String
+  team      Team      @relation(fields: [teamId], references: [id])
+  name      String
+  email     String
+  timeZone  String
+  currency  String
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+  invoices  Invoice[]
+
+  @@unique([teamId, email])
+}
+
+model Invoice {
+  id             String     @id @default(cuid())
+  teamId         String
+  team           Team       @relation(fields: [teamId], references: [id])
+  customerId     String
+  customer       Customer   @relation(fields: [customerId], references: [id])
+  number         String
+  status         String     @default("open")
+  currency       String
+  issueDate      DateTime   @db.Date
+  netDays        Int
+  dueDate        DateTime   @db.Date
+  dueAt          DateTime   @db.Timestamptz(3)
+  taxRateBp      Int        @default(0)
+  subtotalCents  Int
+  taxCents       Int
+  totalCents     Int
+  paymentAttempt Int        @default(0)
+  paidAt         DateTime?  @db.Timestamptz(3)
+  lastReminderAt DateTime?  @db.Timestamptz(3)
+  createdAt      DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime   @updatedAt @db.Timestamptz(3)
+  lines          LineItem[]
+  payments       Payment[]
+
+  @@unique([teamId, number])
+  @@index([teamId, status])
+}
+
+model LineItem {
+  id             String  @id @default(cuid())
+  invoiceId      String
+  invoice        Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  position       Int
+  description    String
+  quantityMilli  Int
+  unitPriceCents Int
+  amountCents    Int
+}
+
+model Payment {
+  id             String   @id @default(cuid())
+  invoiceId      String
+  invoice        Invoice  @relation(fields: [invoiceId], references: [id])
+  chargeId       String   @unique
+  idempotencyKey String
+  amountCents    Int
+  status         String
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+}
+
+model WebhookEvent {
+  id         String   @id
+  type       String
+  receivedAt DateTime @default(now()) @db.Timestamptz(3)
+}
+
+model Activity {
+  id        String   @id @default(cuid())
+  teamId    String
+  team      Team     @relation(fields: [teamId], references: [id])
+  kind      String
+  message   String
+  invoiceId String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([teamId, createdAt])
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  type        String
+  payload     Json
+  status      String    @default("queued")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  runAt       DateTime  @db.Timestamptz(3)
+  lockedAt    DateTime? @db.Timestamptz(3)
+  lastError   String?
+  uniqueKey   String?   @unique
+  finishedAt  DateTime? @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@index([status, runAt])
+}

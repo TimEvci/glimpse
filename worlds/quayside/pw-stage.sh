@@ -1,7 +1,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 S="$(cd .. && pwd)"
-APP="${QUAYSIDE_APP:-$S/glimpse-refapp}"
+APP="${QUAYSIDE_APP:-$(pwd)/worlds/quayside/app}"
 OUT="${PW_STAGE:-target/pw-stage}"
 P="$APP/node_modules/.pnpm"
 rm -rf "$OUT" && mkdir -p "$OUT/node_modules/@playwright" "$OUT/scripts"

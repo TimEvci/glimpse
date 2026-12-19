@@ -1,7 +1,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 S="$(cd .. && pwd)"
-APP="${QUAYSIDE_APP:-$S/glimpse-refapp}"
+APP="${QUAYSIDE_APP:-$(pwd)/worlds/quayside/app}"
 t() { python3 -c 'import time; print(time.time())'; }
 t0=$(t)
 (cd "$APP" && NEXT_TELEMETRY_DISABLED=1 NEXT_OUTPUT=standalone NEXT_DIST_DIR=.sandbox/glimpse-next pnpm exec next build > /dev/null)

@@ -1,0 +1,54 @@
+{
+  "case": "invoices phone dark",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "viewport",
+      "width": 390,
+      "height": 844
+    },
+    {
+      "do": "media",
+      "color_scheme": "dark",
+      "reduced_motion": "reduce"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "class",
+      "has_word": "dark"
+    },
+    {
+      "expect": "no_sideways_scroll"
+    },
+    {
+      "do": "save",
+      "name": "invoices-phone-dark"
+    }
+  ]
+}

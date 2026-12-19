@@ -1,0 +1,118 @@
+{
+  "case": "an admin uploads a logo; it is resized and shows in the sidebar",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/settings"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "upload",
+      "target": {
+        "label": "Team logo"
+      },
+      "file": {
+        "name": "notes.txt",
+        "type": "text/plain",
+        "text": "not an image"
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Upload logo"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "The file is not a readable image"
+      }
+    },
+    {
+      "do": "upload",
+      "target": {
+        "label": "Team logo"
+      },
+      "file": {
+        "name": "logo.png",
+        "type": "image/png",
+        "png": {
+          "width": 1200,
+          "height": 600,
+          "color": "#0f766e"
+        }
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Upload logo"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Logo saved (256×128)."
+      }
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "img",
+        "name": "Current team logo"
+      }
+    },
+    {
+      "expect": "image",
+      "target": {
+        "role": "img",
+        "name": "Current team logo"
+      },
+      "width": 256,
+      "height": 128
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "tag": "img",
+        "in": {
+          "attr": "data-sidebar",
+          "is": "header"
+        }
+      }
+    },
+    {
+      "expect": "image",
+      "target": {
+        "tag": "img",
+        "in": {
+          "attr": "data-sidebar",
+          "is": "header"
+        }
+      },
+      "width": 256
+    }
+  ]
+}

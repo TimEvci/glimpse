@@ -1,0 +1,80 @@
+{
+  "case": "an admin signs in, sees settings, and signs out",
+  "world": {
+    "snapshot": "target/qs-anon",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/login"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Email"
+      },
+      "text": "admin@quayside.test"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Password"
+      },
+      "text": "quayside-pass-1"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Sign in"
+      }
+    },
+    {
+      "expect": "url",
+      "glob": "**/dashboard"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "link",
+        "name": "Settings"
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Sign out"
+      }
+    },
+    {
+      "expect": "url",
+      "glob": "**/login"
+    },
+    {
+      "do": "navigate",
+      "url": "/invoices"
+    },
+    {
+      "expect": "url",
+      "glob": "**/login"
+    }
+  ]
+}
