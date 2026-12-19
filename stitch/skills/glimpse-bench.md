@@ -6,7 +6,9 @@ Use when a Glimpse insight or patch claims a speed, CPU or memory effect.
 
 Glimpse runs on Apple Hypervisor.framework. This sandbox cannot run it. So you cannot measure here. Never write a measured number you did not measure. Write the expected effect as a prediction and give the exact bench command. A Mac verifier runs it and posts the result on the PR.
 
-What you can run here: `cargo fmt --check`, `cargo clippy`, and `cargo build` for `guest-init` and `probes/kvm` (Linux targets), and the unit tests that do not need a hypervisor. If KVM is available in the sandbox (`/dev/kvm`), you may run `probes/kvm`.
+What you can run here: `cargo fmt --check`, `cargo clippy`, and `cargo build` for `guest-init` and `probes/kvm` (Linux targets), and the unit tests that do not need a hypervisor. If KVM is available in the sandbox (`/dev/kvm`), you may run `probes/kvm` and the x86-64 back end.
+
+GitHub Actions on `ubuntu-latest` has KVM. For x86-64 back end work, the PR's CI job is the proof: add or extend a job that boots the guest and runs the claims on that runner, and print its numbers in the job log as `bench:` lines. Never mark a claim as proven when the job skipped it.
 
 ## Bench protocol (the Mac verifier follows it)
 
