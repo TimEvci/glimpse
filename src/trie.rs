@@ -1,0 +1,352 @@
+use super::*;
+
+struct Leaf {
+    case: usize,
+    branch: String,
+    lines: Vec<String>,
+    needles: Vec<String>,
+    frames: PathBuf,
+    cost: u64,
+}
+
+struct Node {
+    lines: Vec<String>,
+    children: Vec<usize>,
+    ends: Vec<usize>,
+    leaves: Vec<usize>,
+    cost: u64,
+}
+
+struct Tree {
+    leaves: Vec<Leaf>,
+    nodes: Vec<Node>,
+}
+
+static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Tokens(i32, i32);
+
+impl Tokens {
+    fn new(n: usize) -> Tokens {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { os::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+        let t = Tokens(fds[0], fds[1]);
+        for _ in 0..n {
+            t.release();
+        }
+        t
+    }
+    fn acquire(&self) {
+        let mut b = 0u8;
+        loop {
+            match unsafe { os::read(self.0, (&mut b as *mut u8).cast(), 1) } {
+                1 => break,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                n => panic!("job token read returned {n}: {}", std::io::Error::last_os_error()),
+            }
+        }
+        HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn release(&self) {
+        HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let b = 0u8;
+        loop {
+            match unsafe { os::write(self.1, (&b as *const u8).cast(), 1) } {
+                1 => break,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+                n => panic!("job token write returned {n}: {}", std::io::Error::last_os_error()),
+            }
+        }
+    }
+    fn wait(&self, pids: Vec<i32>) {
+        for pid in pids {
+            let mut status = 0;
+            while unsafe { os::waitpid(pid, &mut status, 0) } == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+            let signal = status & 0x7f;
+            if signal != 0 && signal != 0x7f {
+                eprintln!("trie: process {pid} died by signal {signal}; its job token is returned");
+                self.release();
+            }
+        }
+    }
+}
+
+fn cost(lines: &[String]) -> u64 {
+    lines.iter().map(|l| l.strip_prefix("advance ").and_then(|ms| ms.parse().ok()).unwrap_or(0) + 500).sum()
+}
+
+fn build(nodes: &mut Vec<Node>, leaves: &[Leaf], ids: Vec<usize>, depth: usize) -> usize {
+    let first = &leaves[ids[0]].lines;
+    let mut end = depth;
+    while ids.iter().all(|&i| leaves[i].lines.len() > end && leaves[i].lines[end] == first[end]) {
+        end += 1;
+    }
+    let ends: Vec<usize> = ids.iter().copied().filter(|&i| leaves[i].lines.len() == end).collect();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for &i in ids.iter().filter(|&&i| leaves[i].lines.len() > end) {
+        let line = &leaves[i].lines[end];
+        match groups.iter_mut().find(|(l, _)| l == line) {
+            Some((_, g)) => g.push(i),
+            None => groups.push((line.clone(), vec![i])),
+        }
+    }
+    let at = nodes.len();
+    nodes.push(Node {
+        lines: first[depth..end].to_vec(),
+        children: Vec::new(),
+        ends,
+        leaves: ids.clone(),
+        cost: ids.iter().map(|&i| leaves[i].cost).max().unwrap_or(0),
+    });
+    let mut children: Vec<usize> = groups.into_iter().map(|(_, g)| build(nodes, leaves, g, end)).collect();
+    children.sort_by_key(|&c| std::cmp::Reverse(nodes[c].cost));
+    nodes[at].children = children;
+    at
+}
+
+fn write_leaf(vm: &Vm<Platform>, t: &Tree, leaf: usize, result: Result<&'static str, String>, out: &Path) {
+    let l = &t.leaves[leaf];
+    let b = branch_of(vm, result, &l.lines, &l.needles, vm.stats.host_ms);
+    let mut text = format!("exits {}\nwakes {}\nguest_ms {}\nhost_ms {}\n", b.exits, b.wakes, b.guest_ms, b.host_ms);
+    for e in &b.errors {
+        text.push_str(&format!("error {}\n", e.replace('\n', " ")));
+    }
+    for (k, v) in &b.obs {
+        text.push_str(&format!("obs {k} {v}\n"));
+    }
+    for c in &b.console {
+        text.push_str(&format!("console {}\n", c.replace('\n', " ")));
+    }
+    for (needle, n) in &b.memory_hits {
+        text.push_str(&format!("mem {n}\t{}\n", needle.replace('\n', " ")));
+    }
+    std::fs::write(out.join(format!("{leaf}.txt")), text).expect("write leaf result");
+}
+
+fn read_leaf(path: &Path) -> Branch {
+    let mut b = Branch {
+        obs: Default::default(),
+        console: Vec::new(),
+        errors: Vec::new(),
+        exits: 0,
+        wakes: 0,
+        guest_ms: 0.0,
+        host_ms: 0.0,
+        memory_hits: Default::default(),
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        b.errors.push("the branch did not report a result".into());
+        return b;
+    };
+    for line in text.lines() {
+        let (k, v) = line.split_once(' ').unwrap_or((line, ""));
+        match k {
+            "exits" => b.exits = v.parse().unwrap_or(0),
+            "wakes" => b.wakes = v.parse().unwrap_or(0),
+            "guest_ms" => b.guest_ms = v.parse().unwrap_or(0.0),
+            "host_ms" => b.host_ms = v.parse().unwrap_or(0.0),
+            "error" => b.errors.push(v.to_string()),
+            "console" => b.console.push(v.to_string()),
+            "obs" => {
+                let (k, v) = v.split_once(' ').unwrap_or((v, ""));
+                b.obs.insert(k.to_string(), v.to_string());
+            }
+            "mem" => {
+                let (n, needle) = v.split_once('\t').unwrap_or(("0", v));
+                b.memory_hits.insert(needle.to_string(), n.parse().unwrap_or(0));
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+struct Run<'a> {
+    tree: &'a Tree,
+    tokens: &'a Tokens,
+    out: &'a Path,
+}
+
+fn child(r: &Run, body: impl FnOnce()) -> ! {
+    r.tokens.acquire();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
+        r.tokens.release();
+    }
+    let _ = std::io::stdout().flush();
+    unsafe { os::_exit(0) }
+}
+
+fn walk(vm: &mut Vm<Platform>, r: &Run, n: usize) {
+    let node = &r.tree.nodes[n];
+    vm.frames = r.tree.leaves[node.leaves[0]].frames.clone();
+    vm.commands = node.lines.iter().map(|l| (ACTION, l.clone())).collect();
+    vm.pause_at_end = true;
+    vm.paused = false;
+    let t0 = Instant::now();
+    let result = vm.run();
+    vm.stats.host_ms += t0.elapsed().as_secs_f64() * 1e3;
+    let stopped = match &result {
+        Ok("paused") => {
+            vm.stats.exits -= 1;
+            None
+        }
+        Ok(why) => Some(format!("the guest stopped: {why}")),
+        Err(e) => Some(e.clone()),
+    };
+    for &leaf in &node.ends {
+        write_leaf(vm, r.tree, leaf, stopped.clone().map_or(Ok(""), Err), r.out);
+    }
+    if let Some(why) = stopped {
+        for &leaf in node.leaves.iter().filter(|l| !node.ends.contains(l)) {
+            write_leaf(vm, r.tree, leaf, Err(why.clone()), r.out);
+        }
+        return;
+    }
+    match node.children.as_slice() {
+        [] => {}
+        [only] => walk(vm, r, *only),
+        children => {
+            let state = vm.cpu_state();
+            vm.cpu.unmap_ram(RAM_BASE, ram_size());
+            vm.cpu.destroy();
+            r.tokens.release();
+            let _ = std::io::stdout().flush();
+            let mut pids = Vec::new();
+            for &c in children {
+                let pid = unsafe { os::fork() };
+                if pid < 0 {
+                    eprintln!("trie: fork failed: {}", std::io::Error::last_os_error());
+                    break;
+                }
+                if pid == 0 {
+                    child(r, || {
+                        vm.cpu = Platform::new();
+                        vm.cpu.map_ram(vm.ram, RAM_BASE, ram_size());
+                        vm.set_cpu_state(&state);
+                        walk(vm, r, c)
+                    });
+                }
+                pids.push(pid);
+            }
+            r.tokens.wait(pids);
+        }
+    }
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    let mut jobs = 10;
+    let mut files = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--jobs" {
+            jobs = it.next().and_then(|n| n.parse().ok()).unwrap_or(jobs);
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if jobs == 0 {
+        println!("--jobs must be at least 1");
+        return ExitCode::from(2);
+    }
+    let start = Instant::now();
+    let mut cases = Vec::new();
+    let mut invalid = 0;
+    let mut kept = Vec::new();
+    for f in &files {
+        match load_case(f) {
+            Err(e) => {
+                println!("INVALID  {f}\n        {}", e.replace('\n', "\n        "));
+                invalid += 1;
+            }
+            Ok((c, h)) => match world_hash(f, &c) {
+                Err((e, _)) => {
+                    println!("FAIL  {f}\n        {e}");
+                    invalid += 1;
+                }
+                Ok(w) => {
+                    cases.push((c, h, w));
+                    kept.push(f.clone());
+                }
+            },
+        }
+    }
+    let files = kept;
+    let mut worlds: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    let mut leaves = Vec::new();
+    for (i, (c, _, _)) in cases.iter().enumerate() {
+        let stem = Path::new(&files[i]).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let frames = PathBuf::from("target/case-frames").join(&stem);
+        let _ = std::fs::remove_dir_all(&frames);
+        for (branch, lines) in c.branch_lines() {
+            worlds.entry(c.snapshot.clone()).or_default().push(leaves.len());
+            leaves.push(Leaf { case: i, needles: c.memory_needles(&branch), branch, cost: cost(&lines), lines, frames: frames.clone() });
+        }
+    }
+    let total_lines: usize = leaves.iter().map(|l| l.lines.len()).sum();
+    let mut nodes = Vec::new();
+    let roots: Vec<(String, usize)> = worlds.into_iter().map(|(w, ids)| (w, build(&mut nodes, &leaves, ids, 0))).collect();
+    let trie_lines: usize = nodes.iter().map(|n| n.lines.len()).sum();
+    let tree = Tree { leaves, nodes };
+    let out = PathBuf::from("target/trie-results").join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("results dir");
+    let tokens = Tokens::new(jobs);
+    let run = Run { tree: &tree, tokens: &tokens, out: &out };
+    let _ = std::io::stdout().flush();
+    let mut pids = Vec::new();
+    for (world, root) in &roots {
+        let pid = unsafe { os::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            child(&run, || {
+                let dir = PathBuf::from(world);
+                let (cpu, gic) = read_state(&dir);
+                use_snapshot_ram(&dir);
+                let mut vm = Vm::<Platform>::new(map_snapshot(&dir), parse_clock(&std::env::var("GLIMPSE_CLOCK").unwrap_or_else(|_| "jump".into())), start);
+                vm.quiet = std::env::var_os("GLIMPSE_GUEST_LOG").is_none();
+                vm.set_cpu_state(&cpu);
+                vm.gic = gic;
+                walk(&mut vm, &run, *root)
+            });
+        }
+        pids.push(pid);
+    }
+    tokens.wait(pids);
+    let reported = std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0);
+    let _ = std::fs::create_dir_all("target/case-logs");
+    let mut passed = 0;
+    for (i, (c, case_hash, world_hash)) in cases.iter().enumerate() {
+        let branches: Vec<(String, Branch)> = (0..tree.leaves.len())
+            .filter(|&l| tree.leaves[l].case == i)
+            .map(|l| (tree.leaves[l].branch.clone(), read_leaf(&out.join(format!("{l}.txt")))))
+            .collect();
+        let (report, pass) = case_report(c, case_hash, world_hash, &branches);
+        let stem = Path::new(&files[i]).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let _ = std::fs::write(PathBuf::from("target/case-logs").join(format!("{stem}.log")), &report);
+        let guest_s: f64 = branches.iter().map(|(_, b)| b.guest_ms).sum::<f64>() / 1e3;
+        println!("{}  guest {guest_s:>7.2} s  {}", if pass { "pass" } else { "FAIL" }, files[i]);
+        if pass {
+            passed += 1;
+        } else {
+            for line in report.lines().filter(|l| l.starts_with("  error") || l.starts_with("FAIL")) {
+                println!("        {}", line.trim_start());
+            }
+        }
+    }
+    println!(
+        "{passed} of {} passed, wall {:.2} s, {jobs} at a time; trie ran {trie_lines} of {total_lines} lines in {} nodes, {} leaves reported",
+        cases.len() + invalid,
+        start.elapsed().as_secs_f64(),
+        tree.nodes.len(),
+        reported
+    );
+    let _ = std::fs::remove_dir_all(&out);
+    if passed == cases.len() + invalid {
+        ExitCode::SUCCESS
+    } else if invalid > 0 && passed == cases.len() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::FAILURE
+    }
+}

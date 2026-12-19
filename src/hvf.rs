@@ -44,6 +44,8 @@ mod ffi {
         pub fn hv_vm_create(config: *mut c_void) -> hv_return_t;
         pub fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> hv_return_t;
         pub fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
+        pub fn hv_vm_destroy() -> hv_return_t;
+        pub fn hv_vcpu_destroy(vcpu: hv_vcpu_t) -> hv_return_t;
         pub fn hv_vcpu_create(vcpu: *mut hv_vcpu_t, exit: *mut *mut hv_vcpu_exit_t, config: *mut c_void) -> hv_return_t;
         pub fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
         pub fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u64) -> hv_return_t;
@@ -186,6 +188,11 @@ impl Backend for Hvf {
             ffi::EXIT_EXCEPTION => self.decode(exit.exception.syndrome, exit.exception.physical_address),
             r => Exit::Error(format!("unexpected exit reason {r}")),
         }
+    }
+
+    fn destroy(&mut self) {
+        ok("hv_vcpu_destroy", unsafe { ffi::hv_vcpu_destroy(self.vcpu) });
+        ok("hv_vm_destroy", unsafe { ffi::hv_vm_destroy() });
     }
 
     fn complete(&mut self, value: u64) {

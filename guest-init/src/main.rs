@@ -1,3 +1,5 @@
+#[path = "../../src/tree.rs"]
+mod tree;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,6 +14,7 @@ unsafe extern "C" {
     fn sync();
     fn reboot(cmd: i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
     fn mount(
         src: *const std::ffi::c_char,
         target: *const std::ffi::c_char,
@@ -20,6 +23,9 @@ unsafe extern "C" {
         data: *const u8,
     ) -> i32;
     fn pipe(fds: *mut i32) -> i32;
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn ioctl(fd: i32, req: u64, ...) -> i32;
+    fn clock_settime(clock: i32, ts: *const [i64; 2]) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
 }
 
@@ -34,9 +40,14 @@ const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
 const RUN: u64 = BROWSER | 2;
 const ACTION: u64 = BROWSER | 3;
+const WORLD: u64 = BROWSER | 4;
+const PUT: u64 = BROWSER | 5;
+const TREEHASH: u64 = BROWSER | 6;
+const INBOX: usize = 16 << 20;
 const SETTLE_MS: u64 = 2000;
 const BROWSER_SETTLE_MS: u64 = 2000;
 const TIMEOUT: Duration = Duration::from_secs(120);
+static DEV: std::sync::atomic::AtomicPtr<u64> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 fn mount_fs(fstype: &str, target: &str) {
     let _ = std::fs::create_dir_all(target);
@@ -55,9 +66,53 @@ fn os_pipe() -> (i32, i32) {
     (fds[0], fds[1])
 }
 
+const PAGE_JS: &str = include_str!("page.js");
+
+fn str_field(json: &str, key: &str) -> Option<String> {
+    let at = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let mut out = String::new();
+    let mut chars = json[at..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?).unwrap_or('?'));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn http_get(url: &str, header: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let mut s = std::net::TcpStream::connect(host).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let extra = if header.is_empty() { String::new() } else { format!("{header}\r\n") };
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Some(text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
 fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let at = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
     Some(&json[at..at + json[at..].find('"')?])
+}
+
+struct Request {
+    loader: String,
+    url: String,
+    responded: bool,
+    last: Instant,
 }
 
 struct Browser {
@@ -67,6 +122,9 @@ struct Browser {
     cdp_in: mpsc::Receiver<String>,
     next_id: u64,
     session: String,
+    inflight: std::collections::BTreeMap<String, Request>,
+    net_active: Instant,
+    offsite: Vec<String>,
 }
 
 impl Browser {
@@ -77,6 +135,7 @@ impl Browser {
         cmd.args([
             "--no-sandbox",
             "--disable-gpu",
+            "--hide-scrollbars",
             "--enable-logging=stderr",
             "--v=0",
             "--user-data-dir=/tmp/chrome",
@@ -142,9 +201,24 @@ impl Browser {
             cdp_in,
             next_id: 1,
             session: String::new(),
+            inflight: Default::default(),
+            net_active: Instant::now(),
+            offsite: Vec::new(),
         };
-        b.wait_console(kmsg, "ready")?;
-        let targets = b.call(None, "Target.getTargets", "{}")?;
+        if url.starts_with("file:///journey") {
+            b.wait_console(kmsg, "ready")?;
+        }
+        let t0 = Instant::now();
+        let targets = loop {
+            let t = b.call(None, "Target.getTargets", "{}")?;
+            if t.contains("\"type\":\"page\"") {
+                break t;
+            }
+            if t0.elapsed() > TIMEOUT {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let page = targets.split("\"type\":\"page\"").next()?;
         let target = page.rsplit("\"targetId\":\"").next()?.split('"').next()?.to_string();
         let attached = b.call(None, "Target.attachToTarget", &format!("{{\"targetId\":\"{target}\",\"flatten\":true}}"))?;
@@ -168,6 +242,50 @@ impl Browser {
             if m.starts_with(&format!("{{{want}")) || m.contains(&want) && !m.contains("\"method\"") {
                 return Some(m);
             }
+            self.on_event(&m);
+        }
+    }
+
+    fn on_event(&mut self, m: &str) {
+        let Some(method) = field(m, "method") else { return };
+        let id = || field(m, "requestId").map(str::to_string);
+        match method {
+            "Network.requestWillBeSent" => {
+                if let Some(url) = str_field(m, "url") {
+                    let local = ["data:", "blob:", "file:", "about:", "chrome-error:", "http://127.0.0.1:", "http://127.0.0.1/", "http://localhost:", "http://localhost/"]
+                        .iter()
+                        .any(|p| url.starts_with(p));
+                    if !local && self.offsite.len() < 20 {
+                        self.offsite.push(url.chars().take(200).collect());
+                    }
+                }
+                if let Some(id) = id()
+                    && !m.contains("\"type\":\"EventSource\"")
+                {
+                    let url: String = str_field(m, "url").unwrap_or_default().chars().take(120).collect();
+                    let loader = field(m, "loaderId").unwrap_or_default().to_string();
+                    self.inflight.insert(id, Request { loader, url, responded: false, last: Instant::now() });
+                    self.net_active = Instant::now();
+                }
+            }
+            "Page.frameNavigated" if !m.contains("\"parentId\"") => {
+                if let Some(loader) = field(m, "loaderId") {
+                    self.inflight.retain(|_, r| r.loader == loader);
+                }
+            }
+            "Network.responseReceived" | "Network.dataReceived" => {
+                if let Some(r) = id().and_then(|id| self.inflight.get_mut(&id)) {
+                    r.responded |= method == "Network.responseReceived";
+                    r.last = Instant::now();
+                }
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(id) = id() {
+                    self.inflight.remove(&id);
+                    self.net_active = Instant::now();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -192,6 +310,113 @@ impl Browser {
             } else if other < 40 && !line.contains("dbus") {
                 other += 1;
                 log(kmsg, &format!("chromium: {line}"));
+            }
+        }
+    }
+
+    fn eval_str(&mut self, expr: &str, gesture: bool) -> Option<String> {
+        let session = self.session.clone();
+        let expr = &format!("{PAGE_JS};{expr}");
+        let params = format!("{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}", json_esc(expr));
+        let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+        str_field(&r, "value").or_else(|| str_field(&r, "description"))
+    }
+
+    fn key_command(&mut self, command: &str) -> Option<()> {
+        let session = self.session.clone();
+        for kind in ["rawKeyDown", "keyUp"] {
+            let cmds = if kind == "rawKeyDown" { format!(",\"commands\":[\"{command}\"]") } else { String::new() };
+            self.call(Some(&session), "Input.dispatchKeyEvent", &format!("{{\"type\":\"{kind}\"{cmds}}}"))?;
+        }
+        Some(())
+    }
+
+    fn point(&mut self, kmsg: &mut File, target: &str) -> Option<Option<(f64, f64)>> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let v = self.eval_str(&format!("__glimpse.point({target})"), true)?;
+            if v == "clicked" {
+                return Some(None);
+            }
+            if let Some(p) = v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
+                return Some(Some(p));
+            }
+            if Instant::now() >= until {
+                log(kmsg, &format!("error {v}"));
+                let _ = self.try_action(kmsg, "savefull failed");
+                return None;
+            }
+            if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
+                self.console_line(kmsg, &line)?;
+            }
+        }
+    }
+
+    fn check(&mut self, kmsg: &mut File, check: &str, http: Option<(&str, &str)>) -> Option<()> {
+        let body = match http {
+            Some((url, header)) => http_get(url, header).unwrap_or_default(),
+            None => String::new(),
+        };
+        let v = self.eval_str(&format!("__glimpse.check({check}, \"{}\")", json_esc(&body)), false)?;
+        if v == "ok" {
+            return Some(());
+        }
+        let page = self.eval_str("__glimpse.quiet()", false).unwrap_or_default();
+        log(kmsg, &format!("error check failed: {check} -> {v}; page {page}, {} requests in flight", self.inflight.len()));
+        let _ = self.try_action(kmsg, "savefull failed");
+        None
+    }
+
+    fn expect(&mut self, kmsg: &mut File, ms: u64, check: &str, http: Option<(&str, &str)>) -> Option<()> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut last = String::new();
+        loop {
+            let body = match http {
+                Some((url, header)) => http_get(url, header).unwrap_or_default(),
+                None => String::new(),
+            };
+            last = self.eval_str(&format!("__glimpse.check({check}, \"{}\")", json_esc(&body)), false).unwrap_or(last);
+            if last == "ok" {
+                return Some(());
+            }
+            if Instant::now() >= until {
+                log(kmsg, &format!("error expect failed: {check} -> {last}"));
+                let _ = self.try_action(kmsg, "savefull failed");
+                return None;
+            }
+            if let Ok(line) = self.console.recv_timeout(Duration::from_millis(if http.is_some() { 100 } else { 20 })) {
+                self.console_line(kmsg, &line)?;
+            }
+        }
+    }
+
+    fn settle(&mut self, kmsg: &mut File) -> Option<()> {
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut last = String::new();
+        let mut rounds = 0;
+        loop {
+            while let Ok(m) = self.cdp_in.try_recv() {
+                self.on_event(&m);
+            }
+            let q = self.eval_str("__glimpse.quiet()", false).unwrap_or_default();
+            rounds += 1;
+            let waiting = self.inflight.values().any(|r| !r.responded || r.last.elapsed() < SETTLE_WINDOW);
+            if !waiting && q == last && q.ends_with(" idle") {
+                log(kmsg, &format!("settled after {rounds} rounds"));
+                return Some(());
+            }
+            last = q;
+            if Instant::now() >= until {
+                let urls: Vec<&str> = self.inflight.values().map(|r| r.url.as_str()).take(5).collect();
+                log(kmsg, &format!("error did not settle in 30 s: {} requests in flight {urls:?}, page {last}", self.inflight.len()));
+                let _ = self.try_action(kmsg, "savefull failed");
+                return None;
+            }
+            let wake = Instant::now() + SETTLE_WINDOW;
+            while let Some(left) = wake.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+                if let Ok(line) = self.console.recv_timeout(left) {
+                    self.console_line(kmsg, &line)?;
+                }
             }
         }
     }
@@ -231,6 +456,7 @@ impl Browser {
             if m.contains(&want) {
                 return Some(());
             }
+            self.on_event(&m);
         }
     }
 
@@ -333,6 +559,164 @@ impl Browser {
                 };
                 self.type_into(kmsg, kind, target, text)
             }
+            "cookie" => {
+                let mut p = rest.splitn(3, ' ');
+                let (name, value, url) = (p.next()?, p.next()?, p.next()?);
+                let params = format!(
+                    "{{\"name\":\"{}\",\"value\":\"{}\",\"url\":\"{}\",\"secure\":{},\"path\":\"/\"}}",
+                    json_esc(name),
+                    json_esc(value),
+                    json_esc(url),
+                    name.starts_with("__Secure-")
+                );
+                let r = self.call(Some(&session), "Network.setCookie", &params)?;
+                r.contains("\"success\":true").then_some(())
+            }
+            "eval" => self.eval(&format!("String({rest})")).map(|_| ()),
+            "tap" => {
+                let (times, target) = rest.split_once(' ')?;
+                let times = times.parse::<u32>().ok()?;
+                match self.point(kmsg, target)? {
+                    Some((x, y)) => {
+                        for _ in 0..times {
+                            self.click(x, y)?;
+                        }
+                    }
+                    None => {
+                        for _ in 1..times {
+                            self.point(kmsg, target)?;
+                        }
+                    }
+                }
+                Some(())
+            }
+            "fill" => {
+                let (target, text) = rest.split_once('\t').unwrap_or((rest, ""));
+                if text.contains('\n') {
+                    return None;
+                }
+                if target.contains("\"popup\"") {
+                    let v = self.eval_str(&format!("__glimpse.setValue({target}, \"{}\")", json_esc(text)), false)?;
+                    return (v == "ok").then_some(());
+                }
+                let (x, y) = self.point(kmsg, target)??;
+                self.click(x, y)?;
+                self.key_command("selectAll")?;
+                if text.is_empty() {
+                    self.key_command("deleteBackward")
+                } else {
+                    self.call(Some(&session), "Input.insertText", &format!("{{\"text\":\"{}\"}}", json_esc(text))).map(|_| ())
+                }
+            }
+            "upload" => {
+                let (target, file) = rest.split_once('\t')?;
+                let v = self.eval_str(&format!("__glimpse.upload({target}, {file})"), false)?;
+                if v != "ok" {
+                    log(kmsg, &format!("error {v}"));
+                }
+                (v == "ok").then_some(())
+            }
+            "check" => self.check(kmsg, rest, None),
+            "checkhttp" => {
+                let mut parts = rest.splitn(3, '\t');
+                let (url, header, check) = (parts.next()?, parts.next()?, parts.next()?);
+                self.check(kmsg, check, Some((url, header)))
+            }
+            "expect" => {
+                let (ms, check) = rest.split_once(' ')?;
+                self.expect(kmsg, ms.parse().ok()?, check, None)
+            }
+            "expecthttp" => {
+                let (ms, rest) = rest.split_once(' ')?;
+                let mut parts = rest.splitn(3, '\t');
+                let (url, header, check) = (parts.next()?, parts.next()?, parts.next()?);
+                self.expect(kmsg, ms.parse().ok()?, check, Some((url, header)))
+            }
+            "settle" => self.settle(kmsg),
+            "offsite" => {
+                while let Ok(m) = self.cdp_in.try_recv() {
+                    self.on_event(&m);
+                }
+                for url in &self.offsite {
+                    log(kmsg, &format!("error request left the machine: {url}"));
+                }
+                self.offsite.is_empty().then_some(())
+            }
+            "mark" => self.eval_str("String(window.__glimpseMark = true)", false).map(|_| ()),
+            "popup" => (self.eval_str(&format!("__glimpse.popup(\"{}\")", json_esc(rest)), true)? == "ok").then_some(()),
+            "closepopup" => self.eval_str("__glimpse.closePopup()", false).map(|_| ()),
+            "media" => {
+                let features: Vec<String> = rest
+                    .split_whitespace()
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, v)| format!("{{\"name\":\"{}\",\"value\":\"{}\"}}", json_esc(k), json_esc(v)))
+                    .collect();
+                let params = format!("{{\"features\":[{}]}}", features.join(","));
+                self.call(Some(&session), "Emulation.setEmulatedMedia", &params).map(|_| ())
+            }
+            "viewport" => {
+                let (w, h) = rest.split_once(' ')?;
+                let params = format!("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false}}", w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+                self.call(Some(&session), "Emulation.setDeviceMetricsOverride", &params).map(|_| ())
+            }
+            "netwatch" => {
+                let session = self.session.clone();
+                self.call(Some(&session), "Network.enable", "{}")?;
+                self.inflight.clear();
+                Some(())
+            }
+            "idle" => {
+                let (quiet, rest) = rest.split_once(' ')?;
+                let (ms, expr) = rest.split_once(' ')?;
+                let quiet = Duration::from_millis(quiet.parse().ok()?);
+                let until = Instant::now() + Duration::from_millis(ms.parse().ok()?);
+                loop {
+                    while let Ok(m) = self.cdp_in.try_recv() {
+                        self.on_event(&m);
+                    }
+                    let ok = self.eval(&format!("String(Boolean({expr}))"))? == "true";
+                    if ok && self.inflight.is_empty() && self.net_active.elapsed() >= quiet {
+                        return Some(());
+                    }
+                    if Instant::now() >= until {
+                        log(kmsg, &format!("error idle timed out: {} in flight, {expr}", self.inflight.len()));
+                        return None;
+                    }
+                    if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
+                        self.console_line(kmsg, &line)?;
+                    }
+                }
+            }
+            "until" => {
+                let (ms, expr) = rest.split_once(' ')?;
+                let until = Instant::now() + Duration::from_millis(ms.parse().ok()?);
+                loop {
+                    if self.eval(&format!("String(Boolean({expr}))"))? == "true" {
+                        return Some(());
+                    }
+                    if Instant::now() >= until {
+                        log(kmsg, &format!("error until timed out: {expr}"));
+                        return None;
+                    }
+                    if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
+                        self.console_line(kmsg, &line)?;
+                    }
+                }
+            }
+            "save" | "savefull" => {
+                let params = if verb == "savefull" {
+                    let size = self.eval("JSON.stringify([document.documentElement.scrollWidth, document.documentElement.scrollHeight])")?;
+                    let (w, h) = size.trim_matches(|c| c == '[' || c == ']').split_once(',')?;
+                    format!("{{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{{\"x\":0,\"y\":0,\"width\":{w},\"height\":{h},\"scale\":1}}}}")
+                } else {
+                    "{\"format\":\"png\"}".to_string()
+                };
+                let png = self.call(Some(&session), "Page.captureScreenshot", &params)?;
+                let data = field(&png, "data")?;
+                log(kmsg, &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())));
+                send_blob(&base64(data)?);
+                Some(())
+            }
             "shot" => {
                 let png = self.call(Some(&session), "Page.captureScreenshot", "{\"format\":\"png\"}")?;
                 let data = field(&png, "data")?;
@@ -379,6 +763,8 @@ impl Browser {
         self.wait_console(kmsg, "DONE")
     }
 }
+
+const SETTLE_WINDOW: Duration = Duration::from_millis(400);
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
@@ -444,6 +830,7 @@ fn main() {
     let dev = unsafe { mmap(std::ptr::null_mut(), 0x1000, PROT_RW, MAP_SHARED, mem.as_raw_fd(), GLIMPSE_DEV) };
     assert!(dev as isize != -1, "mmap glimpse device");
     let cmd = dev as *mut u64;
+    DEV.store(cmd, std::sync::atomic::Ordering::SeqCst);
     let result = unsafe { cmd.add(1) };
     std::thread::sleep(Duration::from_millis(SETTLE_MS));
     let mut browser: Option<Browser> = None;
@@ -462,11 +849,32 @@ fn main() {
                 });
                 ok
             }),
-            LAUNCH => timed(|| {
-                browser = Browser::launch(&mut kmsg, "file:///journey.html#wait");
+            LAUNCH => {
+                let url = read_arg(cmd);
+                let url = if url.is_empty() { "file:///journey.html#wait".to_string() } else { url };
+                timed(|| {
+                browser = Browser::launch(&mut kmsg, &url);
                 std::thread::sleep(Duration::from_millis(BROWSER_SETTLE_MS));
                 browser.is_some()
-            }),
+            })
+            }
+            WORLD => {
+                let path = read_arg(cmd);
+                timed(|| world(&mut kmsg, &path))
+            }
+            PUT => {
+                let arg = read_arg(cmd);
+                timed(|| put(&mut kmsg, &arg))
+            }
+            TREEHASH => {
+                let dir = read_arg(cmd);
+                timed(|| {
+                    let t0 = Instant::now();
+                    let h = tree::tree_hash(std::path::Path::new(&dir));
+                    log(&mut kmsg, &format!("treehash {dir} {h:016x} in {} ms", t0.elapsed().as_millis()));
+                    true
+                })
+            }
             ACTION => {
                 let line = read_arg(cmd);
                 timed(|| browser.as_mut().is_some_and(|b| {
@@ -495,5 +903,225 @@ fn main() {
     unsafe {
         sync();
         reboot(RB_POWER_OFF);
+    }
+}
+
+fn loopback_up() -> bool {
+    let fd = unsafe { socket(2, 2, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let mut ifr = [0u8; 40];
+    ifr[..2].copy_from_slice(b"lo");
+    if unsafe { ioctl(fd, 0x8913, ifr.as_mut_ptr()) } < 0 {
+        return false;
+    }
+    let flags = i16::from_ne_bytes([ifr[16], ifr[17]]) | 0x1 | 0x40;
+    ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+    unsafe { ioctl(fd, 0x8914, ifr.as_mut_ptr()) >= 0 }
+}
+
+fn wait_port(port: u16, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn wait_http(url: &str, timeout: Duration) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        if let Ok(mut s) = std::net::TcpStream::connect(host) {
+            let _ = s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes());
+            let mut head = [0u8; 12];
+            if s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3') {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn world(kmsg: &mut File, path: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        log(kmsg, &format!("error world file {path} missing"));
+        return false;
+    };
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut uid = 0u32;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let ok = match verb {
+            "clock" => rest.parse::<i64>().is_ok_and(|secs| unsafe { clock_settime(0, &[secs, 0]) } == 0),
+            "loopback" => loopback_up(),
+            "env" => rest.split_once('=').map(|(k, v)| env.push((k.into(), v.into()))).is_some(),
+            "envfile" => std::fs::read_to_string(rest).is_ok_and(|t| {
+                for l in t.lines() {
+                    if let Some((k, v)) = l.split_once('=') {
+                        env.push((k.into(), v.into()));
+                    }
+                }
+                true
+            }),
+            "user" => rest.parse().map(|u| uid = u).is_ok(),
+            "exec" => {
+                let mut words = rest.split_whitespace();
+                let (Some(name), Some(cwd), Some(prog)) = (words.next(), words.next(), words.next()) else { return false };
+                let mut c = Command::new(prog);
+                c.args(words).current_dir(cwd).envs(env.iter().cloned()).stdin(Stdio::null()).uid(uid).gid(uid);
+                match c.output() {
+                    Ok(out) => {
+                        for line in String::from_utf8_lossy(&out.stdout).lines().chain(String::from_utf8_lossy(&out.stderr).lines()).take(40) {
+                            log(kmsg, &format!("svc {name}: {}", line.chars().take(200).collect::<String>()));
+                        }
+                        out.status.success()
+                    }
+                    Err(e) => {
+                        log(kmsg, &format!("error exec {name}: {e}"));
+                        false
+                    }
+                }
+            }
+            "run" => {
+                let mut words = rest.split_whitespace();
+                let (Some(name), Some(cwd), Some(prog)) = (words.next(), words.next(), words.next()) else { return false };
+                let mut c = Command::new(prog);
+                c.args(words).current_dir(cwd).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).uid(uid).gid(uid);
+                match c.spawn() {
+                    Ok(mut child) => {
+                        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten() {
+                            let mut k = kmsg.try_clone().expect("kmsg");
+                            let name = name.to_string();
+                            std::thread::spawn(move || {
+                                for (i, line) in BufReader::new(stream).lines().map_while(Result::ok).enumerate() {
+                                    if i < 40 || line.contains("rror") || line.contains("FATAL") || line.contains("panic") {
+                                        log(&mut k, &format!("svc {name}: {}", line.chars().take(200).collect::<String>()));
+                                    }
+                                }
+                            });
+                        }
+                        std::mem::forget(child);
+                        true
+                    }
+                    Err(e) => {
+                        log(kmsg, &format!("error run {name}: {e}"));
+                        false
+                    }
+                }
+            }
+            "wait-port" => rest.parse().is_ok_and(|p| wait_port(p, TIMEOUT)),
+            "wait-http" => wait_http(rest, TIMEOUT),
+            _ => false,
+        };
+        log(kmsg, &format!("world {verb} {}: {}", rest.chars().take(80).collect::<String>(), if ok { "ok" } else { "FAILED" }));
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0);
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn send_blob(bytes: &[u8]) {
+    let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        dev.add(4).write_volatile(bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            dev.add(3).write_volatile(u64::from_le_bytes(w));
+        }
+        dev.add(5).write_volatile(0);
+    }
+}
+
+struct Inbox {
+    buf: *mut u8,
+    have: usize,
+    pos: usize,
+    remaining: u64,
+    fills: usize,
+}
+
+impl Read for Inbox {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos == self.have {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = (INBOX as u64).min(self.remaining) as usize;
+            let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                dev.add(8).write_volatile(n as u64);
+                dev.add(7).write_volatile(self.buf as u64);
+            }
+            self.have = n;
+            self.pos = 0;
+            self.remaining -= n as u64;
+            self.fills += 1;
+        }
+        let n = out.len().min(self.have - self.pos);
+        unsafe { std::ptr::copy_nonoverlapping(self.buf.add(self.pos), out.as_mut_ptr(), n) };
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn put(kmsg: &mut File, arg: &str) -> bool {
+    let t0 = Instant::now();
+    let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+    let total = unsafe { dev.add(6).read_volatile() };
+    let buf = unsafe { mmap(std::ptr::null_mut(), INBOX, PROT_RW, 0x02 | 0x20, -1, 0) };
+    if buf as isize == -1 {
+        log(kmsg, "error put: mmap inbox");
+        return false;
+    }
+    for off in (0..INBOX).step_by(4096) {
+        unsafe { buf.add(off).write_volatile(0) };
+    }
+    let mut inbox = Inbox { buf, have: 0, pos: 0, remaining: total, fills: 0 };
+    let result = tree::apply(&mut std::io::BufReader::with_capacity(1 << 20, &mut inbox));
+    unsafe { munmap(buf, INBOX) };
+    match result {
+        Ok(a) => {
+            log(kmsg, &format!(
+                "put {} files={} links={} dirs={} deleted={} bytes={} fills={} in {} ms",
+                arg.split(' ').nth(1).unwrap_or(""), a.files, a.links, a.dirs, a.deleted, a.bytes, inbox.fills, t0.elapsed().as_millis()
+            ));
+            true
+        }
+        Err(e) => {
+            log(kmsg, &format!("error put: {e}"));
+            false
+        }
     }
 }

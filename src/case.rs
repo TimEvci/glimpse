@@ -1,9 +1,14 @@
 use super::Branch;
 use super::json::Json;
 
+fn poll_checks() -> bool {
+    std::env::var("GLIMPSE_SETTLE").is_ok_and(|v| v == "off")
+}
+
 pub enum Target {
     Verify(String),
     Role(String, String),
+    Query(String),
 }
 
 pub enum Action {
@@ -13,6 +18,15 @@ pub enum Action {
     Type(Target, String),
     Shot(String),
     Call(String, String),
+    Fill(Target, String),
+    Upload(Target, String),
+    Expect { check: String, http: Option<(String, String)> },
+    Viewport(u32, u32),
+    Media(String, String),
+    Mark,
+    Popup(String),
+    ClosePopup,
+    Save(String),
 }
 
 pub enum Property {
@@ -28,6 +42,7 @@ pub struct Case {
     pub name: String,
     pub snapshot: String,
     pub world_hash: Option<String>,
+    pub base: String,
     pub seed: u64,
     pub actions: Vec<Action>,
     pub forks: Vec<(String, Vec<Action>)>,
@@ -42,7 +57,32 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("type", &["do", "target", "text"]),
     ("shot", &["do", "name"]),
     ("call", &["do", "fn", "arg"]),
+    ("fill", &["do", "target", "text"]),
+    ("upload", &["do", "target", "file"]),
+    ("viewport", &["do", "width", "height"]),
+    ("media", &["do", "color_scheme", "reduced_motion"]),
+    ("mark", &["do"]),
+    ("popup", &["do", "url"]),
+    ("close_popup", &["do"]),
+    ("save", &["do", "name"]),
 ];
+const CHECKS: &[(&str, &[&str])] = &[
+    ("url", &["expect", "glob", "regex"]),
+    ("visible", &["expect", "target"]),
+    ("enabled", &["expect", "target"]),
+    ("count", &["expect", "target", "is"]),
+    ("text", &["expect", "target", "is", "contains"]),
+    ("value", &["expect", "target", "is"]),
+    ("attr", &["expect", "target", "name", "is", "has_word"]),
+    ("list", &["expect", "target", "attr", "is", "first"]),
+    ("image", &["expect", "target", "width", "height"]),
+    ("not_reloaded", &["expect"]),
+    ("no_sideways_scroll", &["expect"]),
+    ("http", &["expect", "get", "header", "path", "is", "length", "has"]),
+];
+const TARGET_BASES: &[&str] = &["verify", "role", "label", "text", "text_prefix", "testid", "attr", "tag", "page"];
+const TARGET_KEYS: &[&str] =
+    &["verify", "role", "name", "name_prefix", "name_has", "label", "text", "text_prefix", "testid", "attr", "is", "not", "tag", "page", "has_text", "in", "window"];
 const PROPERTIES: &[(&str, &[&str])] = &[
     ("same", &["same", "on"]),
     ("absent", &["absent", "in", "branch"]),
@@ -126,12 +166,38 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
 }
 
+fn query(at: &str, t: &Json, errors: &mut Vec<String>) -> bool {
+    check_keys(at, t, TARGET_KEYS, errors);
+    let bases: Vec<&str> = t.keys().into_iter().filter(|k| TARGET_BASES.contains(k)).collect();
+    if bases.len() != 1 {
+        errors.push(format!("{at}: needs exactly one of {}; got {}", TARGET_BASES.join(", "), if bases.is_empty() { "none".into() } else { bases.join(", ") }));
+        return false;
+    }
+    if let Some(tag) = t.get("tag") {
+        if !tag.str().is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())) {
+            errors.push(format!("{at}.tag: must be an element name such as \"time\"; CSS selectors are not allowed"));
+            return false;
+        }
+    }
+    if let Some(w) = t.get("window") && w.str() != Some("popup") {
+        errors.push(format!("{at}.window: must be \"popup\""));
+        return false;
+    }
+    match t.get("in") {
+        Some(inner) => query(&format!("{at}.in"), inner, errors),
+        None => true,
+    }
+}
+
 fn target(at: &str, v: Option<&Json>, errors: &mut Vec<String>) -> Option<Target> {
     let Some(t) = v else {
         errors.push(format!("{at}: missing \"target\""));
         return None;
     };
     let at = format!("{at}.target");
+    if t.keys().iter().any(|k| !["verify", "role", "name"].contains(k)) || (t.get("role").is_none() && t.get("verify").is_none()) {
+        return query(&at, t, errors).then(|| Target::Query(t.canonical()));
+    }
     check_keys(&at, t, &["verify", "role", "name"], errors);
     if let Some(id) = t.get("verify").and_then(Json::str) {
         if !valid_id(id) {
@@ -157,6 +223,26 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
     let mut out = Vec::new();
     for (i, a) in list.iter().enumerate() {
         let at = format!("{at}[{i}]");
+        if let Some(kind) = a.get("expect") {
+            let Some(kind) = kind.str() else {
+                errors.push(format!("{at}.expect: must be a string"));
+                continue;
+            };
+            let Some((_, keys)) = CHECKS.iter().find(|(n, _)| *n == kind) else {
+                errors.push(unknown(&format!("{at}.expect"), "check", kind, &CHECKS.iter().map(|x| x.0).collect::<Vec<_>>()));
+                continue;
+            };
+            check_keys(&at, a, keys, errors);
+            if keys.contains(&"target") {
+                target(&at, a.get("target"), errors);
+            }
+            let http = (kind == "http").then(|| {
+                let url = need_str(&at, a, "get", errors).unwrap_or("").to_string();
+                (url, a.get("header").and_then(Json::str).unwrap_or("").to_string())
+            });
+            out.push(Action::Expect { check: a.canonical(), http });
+            continue;
+        }
         let Some(verb) = need_str(&at, a, "do", errors) else { continue };
         let Some((_, keys)) = ACTIONS.iter().find(|(n, _)| *n == verb) else {
             errors.push(unknown(&format!("{at}.do"), "action", verb, &ACTIONS.iter().map(|x| x.0).collect::<Vec<_>>()));
@@ -176,6 +262,38 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
                 t.zip(text).map(|(t, s)| Action::Type(t, s.to_string()))
             }
             "shot" => need_str(&at, a, "name", errors).map(|n| Action::Shot(n.to_string())),
+            "fill" => {
+                let t = target(&at, a.get("target"), errors);
+                let text = need_str(&at, a, "text", errors);
+                t.zip(text).map(|(t, s)| Action::Fill(t, s.to_string()))
+            }
+            "upload" => {
+                let t = target(&at, a.get("target"), errors);
+                let file = match a.get("file") {
+                    Some(f @ Json::Obj(_)) => {
+                        check_keys(&format!("{at}.file"), f, &["name", "type", "text", "png"], errors);
+                        Some(f.canonical())
+                    }
+                    _ => {
+                        errors.push(format!("{at}.file: must be {{\"name\", \"type\", \"text\" or \"png\"}}"));
+                        None
+                    }
+                };
+                t.zip(file).map(|(t, f)| Action::Upload(t, f))
+            }
+            "viewport" => {
+                let w = need_num(&at, a, "width", errors);
+                let h = need_num(&at, a, "height", errors);
+                w.zip(h).map(|(w, h)| Action::Viewport(w as u32, h as u32))
+            }
+            "media" => Some(Action::Media(
+                a.get("color_scheme").and_then(Json::str).unwrap_or("light").to_string(),
+                a.get("reduced_motion").and_then(Json::str).unwrap_or("reduce").to_string(),
+            )),
+            "mark" => Some(Action::Mark),
+            "popup" => need_str(&at, a, "url", errors).map(|u| Action::Popup(u.to_string())),
+            "close_popup" => Some(Action::ClosePopup),
+            "save" => need_str(&at, a, "name", errors).map(|n| Action::Save(n.to_string())),
             "call" => {
                 let f = need_str(&at, a, "fn", errors);
                 let arg = a.get("arg").and_then(Json::str).unwrap_or("");
@@ -215,8 +333,9 @@ impl Case {
             errors.push("world: missing \"snapshot\"".into());
         }
         if let Some(w) = world {
-            check_keys("world", w, &["snapshot", "hash"], &mut errors);
+            check_keys("world", w, &["snapshot", "hash", "base"], &mut errors);
         }
+        let base = world.and_then(|w| w.get("base")).and_then(Json::str).unwrap_or("").trim_end_matches('/').to_string();
         let world_hash = world.and_then(|w| w.get("hash")).and_then(Json::str).map(str::to_string);
         let seed = v.get("seed").and_then(Json::num).unwrap_or(0.0) as u64;
         let acts = v.get("actions").map(|a| actions("actions", a, &mut errors)).unwrap_or_default();
@@ -307,6 +426,7 @@ impl Case {
             name,
             snapshot: snapshot.unwrap().to_string(),
             world_hash,
+            base,
             seed,
             actions: acts,
             forks,
@@ -314,34 +434,74 @@ impl Case {
         })
     }
 
-    fn line(a: &Action) -> String {
+    fn url(&self, u: &str) -> String {
+        if u.starts_with('/') { format!("{}{u}", self.base) } else { u.to_string() }
+    }
+
+    fn line(&self, a: &Action) -> String {
         let t = |t: &Target| match t {
             Target::Verify(id) => format!("verify {id}"),
             Target::Role(role, name) => format!("role {role} {name}"),
+            Target::Query(q) => q.clone(),
+        };
+        let q = |t: &Target| match t {
+            Target::Query(q) => q.clone(),
+            Target::Role(role, name) => format!("{{\"name\":{},\"role\":{}}}", super::json::quote(name), super::json::quote(role)),
+            Target::Verify(id) => format!("{{\"attr\":\"data-verify\",\"is\":{}}}", super::json::quote(id)),
         };
         match a {
-            Action::Navigate(u) => format!("navigate {u}"),
+            Action::Navigate(u) => format!("navigate {}", self.url(u)),
             Action::Advance(ms) => format!("advance {ms}"),
-            Action::Activate(target, times) => format!("activate {times} {}", t(target)),
+            Action::Activate(target @ Target::Verify(_), times) => format!("activate {times} {}", t(target)),
+            Action::Activate(target, times) => format!("tap {times} {}", q(target)),
             Action::Type(Target::Verify(id), text) => format!("type verify {id} {text}"),
             Action::Type(Target::Role(role, name), text) => format!("type role {role} {name}\t{text}"),
+            Action::Type(target, text) => format!("fill {}\t{text}", q(target)),
+            Action::Fill(target, text) => format!("fill {}\t{text}", q(target)),
+            Action::Upload(target, file) => format!("upload {}\t{file}", q(target)),
+            Action::Expect { check, http: None } if poll_checks() => format!("expect 10000 {check}"),
+            Action::Expect { check, http: Some((url, header)) } if poll_checks() => format!("expecthttp 10000 {}\t{header}\t{check}", self.url(url)),
+            Action::Expect { check, http: None } => format!("check {check}"),
+            Action::Expect { check, http: Some((url, header)) } => format!("checkhttp {}\t{header}\t{check}", self.url(url)),
+            Action::Viewport(w, h) => format!("viewport {w} {h}"),
+            Action::Media(scheme, motion) => format!("media prefers-color-scheme={scheme} prefers-reduced-motion={motion}"),
+            Action::Mark => "mark".into(),
+            Action::Popup(u) => format!("popup {}", self.url(u)),
+            Action::ClosePopup => "closepopup".into(),
+            Action::Save(n) => format!("savefull {n}"),
             Action::Shot(n) => format!("shot {n}"),
             Action::Call(f, arg) => format!("call {f} {arg}"),
         }
     }
 
+    fn lines(&self, actions: &[Action]) -> Vec<String> {
+        let mut out = Vec::new();
+        for a in actions {
+            out.push(self.line(a));
+            if !self.base.is_empty() && !poll_checks() && !matches!(a, Action::Expect { .. } | Action::Mark | Action::Save(_) | Action::Shot(_)) {
+                out.push("settle".into());
+            }
+        }
+        out
+    }
+
     pub fn branch_lines(&self) -> Vec<(String, Vec<String>)> {
-        let base: Vec<String> = self.actions.iter().map(Case::line).collect();
+        let base = self.lines(&self.actions);
         let forks: Vec<(String, Vec<String>)> = if self.forks.is_empty() {
             vec![("main".to_string(), Vec::new())]
         } else {
-            self.forks.iter().map(|(n, a)| (n.clone(), a.iter().map(Case::line).collect())).collect()
+            self.forks.iter().map(|(n, a)| (n.clone(), self.lines(a))).collect()
         };
         forks
             .into_iter()
             .map(|(name, extra)| {
-                let mut lines = base.clone();
+                let web = !self.base.is_empty();
+                let mut lines = if web { vec!["netwatch".to_string()] } else { Vec::new() };
+                lines.extend(base.clone());
                 lines.extend(extra);
+                if web {
+                    lines.push("offsite".into());
+                }
                 for p in &self.properties {
                     if let Property::Text { target, branch, .. } = p
                         && branch.as_ref().is_none_or(|b| *b == name)

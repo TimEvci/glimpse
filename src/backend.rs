@@ -46,4 +46,7 @@ pub trait Backend: Sized {
     fn set_irq(&mut self, level: bool);
     fn run(&mut self) -> Exit;
     fn complete(&mut self, value: u64);
+    /// Destroys the VM and its vCPU so that the process can fork; call `unmap_ram` first.
+    /// The value must not be used afterwards.
+    fn destroy(&mut self);
 }

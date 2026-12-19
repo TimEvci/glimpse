@@ -15,31 +15,50 @@ def entry(name, mode, data=b"", rdev=(0, 0)):
 
 args = sys.argv[1:]
 init, dest = args[0], args[1]
-rootfs, files = None, []
+rootfs, files, trees = None, [], []
 i = 2
 while i < len(args):
     if args[i] == "--rootfs":
         rootfs = args[i + 1]
+    elif args[i] == "--tree":
+        trees.append(args[i + 1].split("=", 1))
     elif args[i] == "--file":
         files.append(args[i + 1].split("=", 1))
     i += 2
 
 seen = set()
-if rootfs:
-    for dirpath, dirnames, filenames in os.walk(rootfs):
+
+
+def walk(src, prefix):
+    for dirpath, dirnames, filenames in os.walk(src):
         dirnames.sort()
-        rel = os.path.relpath(dirpath, rootfs)
-        if rel != ".":
+        rel = os.path.normpath(os.path.join(prefix, os.path.relpath(dirpath, src)))
+        if rel != "." and rel not in seen:
             entry(rel, 0o040755)
             seen.add(rel)
         for fn in sorted(filenames) + sorted(d for d in dirnames if os.path.islink(os.path.join(dirpath, d))):
             full = os.path.join(dirpath, fn)
             name = os.path.normpath(os.path.join(rel, fn))
+            if name in seen:
+                continue
+            seen.add(name)
             st = os.lstat(full)
             if stat.S_ISLNK(st.st_mode):
                 entry(name, 0o120777, os.readlink(full).encode())
             elif stat.S_ISREG(st.st_mode):
                 entry(name, 0o100000 | (st.st_mode & 0o777), open(full, "rb").read())
+
+
+if rootfs:
+    walk(rootfs, ".")
+for guest, host in trees:
+    parts = guest.strip("/").split("/")
+    for k in range(1, len(parts)):
+        d = "/".join(parts[:k])
+        if d not in seen:
+            entry(d, 0o040755)
+            seen.add(d)
+    walk(host, guest.strip("/"))
 
 for d in ["dev", "proc", "sys", "tmp", "run"]:
     if d not in seen:
