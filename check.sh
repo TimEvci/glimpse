@@ -1,17 +1,18 @@
 set -eu
-set -o pipefail
 cd "$(dirname "$0")"
-TC="$(cd .. && pwd)/.toolchain"
-export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
+. ./tools/common.sh
+preflight_build
+KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
+require_kernel "$KERNEL"
 if grep -rnE "hv_[a-z]|mach_|cntfrq_el0|syndrome" src | grep -v "^src/hvf.rs:" | grep -v "^src/main.rs:"; then
   echo "FAIL: Hypervisor.framework details outside src/hvf.rs"; exit 1
 fi
-"$CARGO_HOME/bin/cargo" build --release --quiet
-"$CARGO_HOME/bin/cargo" test --release --quiet --bin linux 2>&1 | grep -E "test result"
-codesign -f -s - --entitlements entitlements.plist target/release/glimpse-proto 2>/dev/null
+"$CARGO" build --release --quiet
+run_filtered -E "test result" -- "$CARGO" test --release --quiet --bin linux
+run_quiet codesign -f -s - --entitlements entitlements.plist target/release/glimpse-proto
 target/release/glimpse-proto "$@"
-sh boot.sh jump --snapshot target/snap 1 16 16 100 1000 60000 3600000 2>/dev/null | grep -E "^ |^boot|snapshot|stopped|FAIL"
-sh boot.sh worlds target/snap jump 20 1 16 16 100 1000 60000 3600000 2>/dev/null | grep -E "^worlds|stopped|FAIL|note"
+run_filtered -E "^ |^boot|snapshot|stopped|FAIL" -- sh boot.sh jump --snapshot target/snap 1 16 16 100 1000 60000 3600000
+run_filtered -E "^worlds|stopped|FAIL|note" -- sh boot.sh worlds target/snap jump 20 1 16 16 100 1000 60000 3600000
 rm -rf target/snap-other && cp -R target/snap target/snap-other && echo kvm-arm64 > target/snap-other/backend.txt
 set +e
 out=$(target/release/linux worlds target/snap-other jump 1 1 2>&1)

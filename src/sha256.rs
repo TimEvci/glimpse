@@ -11,7 +11,8 @@ const K: [u32; 64] = [
 
 pub struct Sha256 {
     h: [u32; 8],
-    buf: Vec<u8>,
+    buf: [u8; 64],
+    buf_len: usize,
     len: u64,
 }
 
@@ -19,9 +20,11 @@ impl Sha256 {
     pub fn new() -> Sha256 {
         Sha256 {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
-            buf: Vec::with_capacity(64),
+            buf: [0u8; 64],
+            buf_len: 0,
             len: 0,
         }
     }
@@ -34,13 +37,20 @@ impl Sha256 {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b2, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b2) ^ (a & c) ^ (b2 & c);
             let t2 = s0.wrapping_add(maj);
@@ -60,12 +70,14 @@ impl Sha256 {
 
     pub fn update(&mut self, mut data: &[u8]) {
         self.len += data.len() as u64;
-        if !self.buf.is_empty() {
-            let take = (64 - self.buf.len()).min(data.len());
-            self.buf.extend_from_slice(&data[..take]);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
             data = &data[take..];
-            if self.buf.len() == 64 {
-                let b = std::mem::take(&mut self.buf);
+            if self.buf_len == 64 {
+                let b = self.buf;
+                self.buf_len = 0;
                 self.block(&b);
             }
         }
@@ -73,18 +85,20 @@ impl Sha256 {
             self.block(&data[..64]);
             data = &data[64..];
         }
-        self.buf.extend_from_slice(data);
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
 
     pub fn hex(mut self) -> String {
         let bits = self.len * 8;
-        let mut pad = vec![0x80u8];
-        while (self.buf.len() + pad.len()) % 64 != 56 {
-            pad.push(0);
-        }
-        pad.extend_from_slice(&bits.to_be_bytes());
+        let mut pad = [0u8; 72];
+        pad[0] = 0x80;
+        let pad_len = ((55 + 64 - self.buf_len) % 64) + 1;
+        pad[pad_len..pad_len + 8].copy_from_slice(&bits.to_be_bytes());
         let len = self.len;
-        self.update(&pad);
+        self.update(&pad[..pad_len + 8]);
         self.len = len;
         self.h.iter().map(|x| format!("{x:08x}")).collect()
     }
@@ -100,14 +114,56 @@ pub fn hex(data: &[u8]) -> String {
 mod tests {
     #[test]
     fn known_vectors() {
-        assert_eq!(super::hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(super::hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            super::hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         let long = vec![b'a'; 1_000_000];
-        assert_eq!(super::hex(&long), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        assert_eq!(
+            super::hex(&long),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
         let mut s = super::Sha256::new();
         for chunk in long.chunks(37) {
             s.update(chunk);
         }
         assert_eq!(s.hex(), super::hex(&long));
+    }
+
+    #[test]
+    fn incremental_eight_byte_and_boundary_updates() {
+        for &n in &[0usize, 1, 7, 8, 55, 56, 63, 64, 65, 127, 128, 129, 1024] {
+            let data: Vec<u8> = (0..n)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+                .collect();
+            let expected = super::hex(&data);
+
+            let mut s = super::Sha256::new();
+            s.update(&[]);
+            for chunk in data.chunks(8) {
+                s.update(chunk);
+                s.update(&[]);
+            }
+            assert_eq!(s.hex(), expected, "mismatch for len={n}");
+        }
+
+        let mut all = Vec::new();
+        all.extend_from_slice(b"hvf-arm64");
+        let state: Vec<u8> = (0..137u8).collect();
+        all.extend_from_slice(&state);
+        let mut stream = super::Sha256::new();
+        stream.update(b"hvf-arm64");
+        stream.update(&state);
+        for k in 0u64..1000 {
+            let h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17);
+            let bytes = h.to_le_bytes();
+            all.extend_from_slice(&bytes);
+            stream.update(&bytes);
+        }
+        assert_eq!(stream.hex(), super::hex(&all));
     }
 }

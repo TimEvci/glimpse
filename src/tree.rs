@@ -26,25 +26,42 @@ impl PartialEq for Entry {
 }
 
 fn fnv(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    bytes
+        .iter()
+        .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
-    let mut words = bytes.chunks_exact(8);
-    for w in &mut words {
-        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w))
+            .wrapping_mul(0x100_0000_01b3)
+            .rotate_left(29);
     }
-    fnv(h, words.remainder())
+    fnv(h, rest)
 }
 
 fn walk(root: &Path, rel: &str, skip: &[&str], out: &mut Vec<String>) {
-    let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
-    let Ok(read) = std::fs::read_dir(&dir) else { return };
-    let mut names: Vec<String> = read.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut names: Vec<String> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     for name in names {
-        let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        let r = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
         if skip.iter().any(|s| r.contains(s)) {
             continue;
         }
@@ -63,28 +80,51 @@ pub fn entries(root: &Path) -> Vec<String> {
 }
 
 fn link_target(p: &Path) -> Vec<u8> {
-    std::fs::read_link(p).map(|t| t.to_string_lossy().into_owned().into_bytes()).unwrap_or_default()
+    std::fs::read_link(p)
+        .map(|t| t.to_string_lossy().into_owned().into_bytes())
+        .unwrap_or_default()
 }
 
-pub fn manifest(root: &Path, old: Option<&BTreeMap<String, Entry>>, skip: &[&str]) -> BTreeMap<String, Entry> {
+pub fn manifest(
+    root: &Path,
+    old: Option<&BTreeMap<String, Entry>>,
+    skip: &[&str],
+) -> BTreeMap<String, Entry> {
     let mut m = BTreeMap::new();
     let mut list = Vec::new();
     walk(root, "", skip, &mut list);
     for rel in list {
         let p = root.join(&rel);
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
         let mode = meta.mode() & 0o7777;
-        let (size, mtime) = (meta.size(), meta.mtime() * 1_000_000_000 + meta.mtime_nsec());
+        let (size, mtime) = (
+            meta.size(),
+            meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+        );
         let (kind, hash) = if meta.file_type().is_symlink() {
             (LINK, content_hash(&link_target(&p)))
         } else if meta.is_dir() {
             (DIR, 0)
-        } else if let Some(e) = old.and_then(|o| o.get(&rel)).filter(|e| e.kind == FILE && e.size == size && e.mtime == mtime) {
+        } else if let Some(e) = old
+            .and_then(|o| o.get(&rel))
+            .filter(|e| e.kind == FILE && e.size == size && e.mtime == mtime)
+        {
             (FILE, e.hash)
         } else {
             (FILE, content_hash(&std::fs::read(&p).unwrap_or_default()))
         };
-        m.insert(rel, Entry { kind, mode, hash, size, mtime });
+        m.insert(
+            rel,
+            Entry {
+                kind,
+                mode,
+                hash,
+                size,
+                mtime,
+            },
+        );
     }
     m
 }
@@ -93,7 +133,9 @@ pub fn tree_hash(root: &Path) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for rel in entries(root) {
         let p = root.join(&rel);
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
         h = fnv(h, rel.as_bytes());
         if meta.file_type().is_symlink() {
             h = fnv(h, b"\0l");
@@ -126,8 +168,18 @@ pub struct Delta {
     pub total: usize,
 }
 
-pub fn delta(host: &Path, guest: &str, old: Option<&BTreeMap<String, Entry>>, new: &BTreeMap<String, Entry>) -> Delta {
-    let mut d = Delta { stream: Vec::new(), sent: 0, deleted: 0, total: new.len() };
+pub fn delta(
+    host: &Path,
+    guest: &str,
+    old: Option<&BTreeMap<String, Entry>>,
+    new: &BTreeMap<String, Entry>,
+) -> Delta {
+    let mut d = Delta {
+        stream: Vec::new(),
+        sent: 0,
+        deleted: 0,
+        total: new.len(),
+    };
     match old {
         None => push_entry(&mut d.stream, DELETE, 0, guest, &[]),
         Some(old) => {
@@ -151,7 +203,13 @@ pub fn delta(host: &Path, guest: &str, old: Option<&BTreeMap<String, Entry>>, ne
         match e.kind {
             DIR => push_entry(&mut d.stream, DIR, e.mode, &target, &[]),
             LINK => push_entry(&mut d.stream, LINK, e.mode, &target, &link_target(&p)),
-            _ => push_entry(&mut d.stream, FILE, e.mode, &target, &std::fs::read(&p).unwrap_or_default()),
+            _ => push_entry(
+                &mut d.stream,
+                FILE,
+                e.mode,
+                &target,
+                &std::fs::read(&p).unwrap_or_default(),
+            ),
         }
         d.sent += 1;
     }
@@ -163,7 +221,10 @@ pub fn save_manifests(path: &Path, all: &BTreeMap<String, BTreeMap<String, Entry
     let mut text = String::new();
     for (guest, m) in all {
         for (rel, e) in m {
-            text.push_str(&format!("{guest}\t{rel}\t{}\t{:o}\t{:016x}\t{}\t{}\n", e.kind, e.mode, e.hash, e.size, e.mtime));
+            text.push_str(&format!(
+                "{guest}\t{rel}\t{}\t{:o}\t{:016x}\t{}\t{}\n",
+                e.kind, e.mode, e.hash, e.size, e.mtime
+            ));
         }
     }
     std::fs::write(path, text).expect("write files.tsv");
@@ -171,7 +232,9 @@ pub fn save_manifests(path: &Path, all: &BTreeMap<String, BTreeMap<String, Entry
 
 pub fn load_manifests(path: &Path) -> BTreeMap<String, BTreeMap<String, Entry>> {
     let mut all: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return all };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return all;
+    };
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() != 7 {
@@ -184,7 +247,9 @@ pub fn load_manifests(path: &Path) -> BTreeMap<String, BTreeMap<String, Entry>> 
             size: f[5].parse().unwrap_or(u64::MAX),
             mtime: f[6].parse().unwrap_or(0),
         };
-        all.entry(f[0].to_string()).or_default().insert(f[1].to_string(), e);
+        all.entry(f[0].to_string())
+            .or_default()
+            .insert(f[1].to_string(), e);
     }
     all
 }
@@ -210,7 +275,13 @@ fn remove(p: &Path) {
 }
 
 pub fn apply(r: &mut impl Read) -> std::io::Result<Applied> {
-    let mut a = Applied { files: 0, links: 0, dirs: 0, deleted: 0, bytes: 0 };
+    let mut a = Applied {
+        files: 0,
+        links: 0,
+        dirs: 0,
+        deleted: 0,
+        bytes: 0,
+    };
     loop {
         let mut h = [0u8; 17];
         r.read_exact(&mut h)?;
@@ -254,7 +325,10 @@ pub fn apply(r: &mut impl Read) -> std::io::Result<Applied> {
                 let n = std::io::copy(&mut (&mut *r).take(dlen), &mut f)?;
                 f.flush()?;
                 if n != dlen {
-                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short file"));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "short file",
+                    ));
                 }
                 f.set_permissions(std::fs::Permissions::from_mode(mode))?;
                 a.files += 1;
