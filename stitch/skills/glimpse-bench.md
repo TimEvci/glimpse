@@ -16,7 +16,7 @@ GitHub Actions on `ubuntu-latest` has KVM. For x86-64 back end work, the PR's CI
 - 3 runs per arm. Report min, median and max.
 - Report wall seconds and CPU seconds (`/usr/bin/time -p`: user plus sys). CPU seconds rank first because the suite is CPU-bound.
 - Commands:
-  - suite: `python3 tools/cases.py ../glimpse-refapp/cases --jobs 10`
+  - suite: `python3 tools/cases.py worlds/quayside/app/cases --jobs 10`
   - without the 2-hour case: add `--skip relative-time`
   - one lever off: `python3 tools/levers.py <arm> 3`
 - Compare against the base commit on the same machine in the same session, never against old numbers.

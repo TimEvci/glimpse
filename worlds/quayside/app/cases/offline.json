@@ -1,0 +1,33 @@
+{
+  "case": "the app, fakepay and the mail catcher run with the offline guard loaded",
+  "world": {
+    "snapshot": "target/qs-anon",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "expect": "http",
+      "get": "http://127.0.0.1:3100/api/health",
+      "is": {
+        "ok": true,
+        "offlineGuard": true
+      }
+    },
+    {
+      "expect": "http",
+      "get": "http://127.0.0.1:4010/health",
+      "is": {
+        "ok": true,
+        "offlineGuard": true
+      }
+    },
+    {
+      "expect": "http",
+      "get": "http://127.0.0.1:1080/health",
+      "is": {
+        "ok": true,
+        "offlineGuard": true
+      }
+    }
+  ]
+}

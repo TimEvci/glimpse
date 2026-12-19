@@ -1,0 +1,55 @@
+{
+  "case": "a double click on Pay charges the card once",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/inv_0012"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-live",
+      "is": "ready"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay "
+      },
+      "times": 2
+    },
+    {
+      "do": "advance",
+      "ms": 1000
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-payment-state",
+        "is": "paid"
+      }
+    },
+    {
+      "expect": "http",
+      "get": "http://127.0.0.1:4010/v1/charges?reference=inv_0012",
+      "header": "authorization: Bearer fk_test_quayside",
+      "path": "data",
+      "length": 1
+    }
+  ]
+}

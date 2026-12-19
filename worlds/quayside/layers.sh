@@ -1,7 +1,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 S="$(cd .. && pwd)"
-APP="${QUAYSIDE_APP:-$S/glimpse-refapp}"
+APP="${QUAYSIDE_APP:-$(pwd)/worlds/quayside/app}"
 STAGE="${STAGE:-target/quayside-stage}"
 ROOTFS="${ROOTFS:-$S/downloads/alpine/rootfs-quayside}"
 KERNEL="${KERNEL:-$S/downloads/debian-kernel/linux}"

@@ -1,7 +1,7 @@
 import os, re, subprocess, sys, time
 
-CASES = "../glimpse-refapp/cases"
-REFAPP = "../glimpse-refapp"
+CASES = "worlds/quayside/app/cases"
+REFAPP = "worlds/quayside/app"
 SKIP = ["--skip", "relative-time"]
 cases = lambda *extra: ["python3", "tools/cases.py", CASES, *extra]
 ARMS = {

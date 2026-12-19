@@ -10,7 +10,7 @@ The Stitch loop writes Glimpse PRs in a cloud sandbox that cannot run Hypervisor
 ## Setup facts
 
 - Checkout: `glimpse-proto` in the scratch folder, on branch `main` (tracks `origin/main`). Its `target/` holds the built worlds (`qs-*`) and is untracked, so it stays across branch switches.
-- Cases: `../glimpse-refapp/cases` (a local repo, not on GitHub).
+- Cases: `worlds/quayside/app/cases` (vendored).
 - Cargo: `../.toolchain`. The `linux` bin must be codesigned with `entitlements.plist` after each build, as `check.sh` does.
 
 ## Per PR
@@ -20,7 +20,7 @@ Take open PRs on `main` by `google-labs-stitch[bot]`, oldest first. Skip a PR wh
 1. Wait for a quiet machine: load average under 4. Wait at most 30 minutes, then stop the run and say why.
 2. Base numbers: on `main`, build, sign, and run the bench protocol of `glimpse-bench` (3 runs: 28 cases, and 27 with `--skip relative-time`; wall and CPU seconds).
 3. Check out the PR head. If it changes `guest-init/` or `worlds/quayside/`, rebuild the worlds with `QUAYSIDE_SUFFIX=pr<N> sh worlds/quayside/build.sh base` and run the cases with `--worlds pr<N>`. Remove those worlds after.
-4. On the PR head, run `sh check.sh`, the cases (must be 28 of 28), `python3 worlds/quayside/wrong.py ../glimpse-refapp/cases` (every wrong expectation must fail), and the bench protocol. For a bug fix, run its regression test on the base too and confirm that it fails there.
+4. On the PR head, run `sh check.sh`, the cases (must be 28 of 28), `python3 worlds/quayside/wrong.py worlds/quayside/app/cases` (every wrong expectation must fail), and the bench protocol. For a bug fix, run its regression test on the base too and confirm that it fails there.
 5. Scan the diff: no real names, emails, keys or customer data, no Eggflame, no new code comments, and the backend boundary grep from CI passes.
 6. Post one PR comment. Its first line is `glimpse-verify <head sha>`. Then a table of base against PR (min / median / max, wall and CPU) and each check's result.
 7. Squash-merge when all hold: GitHub checks are green, every step above passed, and the PR's median CPU seconds and median wall are each no more than 3% worse than base. Otherwise leave it open and name the failed rule in the comment. Close a PR only when it breaks the scope in `glimpse-north-star`, and say why.

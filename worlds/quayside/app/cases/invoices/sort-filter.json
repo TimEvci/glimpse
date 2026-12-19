@@ -1,0 +1,142 @@
+{
+  "case": "the invoice list sorts and filters",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "list",
+      "target": {
+        "attr": "data-invoice",
+        "in": {
+          "tag": "tbody"
+        }
+      },
+      "attr": "data-invoice",
+      "first": "INV-0014"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "link",
+        "name": "Number"
+      }
+    },
+    {
+      "expect": "url",
+      "glob": "**/invoices?sort=number&dir=asc"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "list",
+      "target": {
+        "attr": "data-invoice",
+        "in": {
+          "tag": "tbody"
+        }
+      },
+      "attr": "data-invoice",
+      "first": "INV-0001"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "link",
+        "name": "Overdue"
+      }
+    },
+    {
+      "expect": "url",
+      "regex": "status=overdue"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "attr": "data-status",
+        "in": {
+          "tag": "tbody"
+        }
+      },
+      "name": "data-status",
+      "is": "overdue"
+    },
+    {
+      "expect": "count",
+      "target": {
+        "attr": "data-status",
+        "not": "overdue",
+        "in": {
+          "tag": "tbody"
+        }
+      },
+      "is": 0
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Search invoices"
+      },
+      "text": "kelp"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Search"
+      }
+    },
+    {
+      "expect": "url",
+      "regex": "q=kelp"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "list",
+      "target": {
+        "attr": "data-invoice",
+        "in": {
+          "tag": "tbody"
+        }
+      },
+      "attr": "data-invoice",
+      "is": [
+        "INV-0007"
+      ]
+    }
+  ]
+}

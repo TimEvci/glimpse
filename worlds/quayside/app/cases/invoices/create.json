@@ -1,0 +1,197 @@
+{
+  "case": "creating an invoice validates input, then saves line items and totals",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/new"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Unit price"
+      },
+      "text": ""
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Create invoice"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-slot",
+        "is": "field-error",
+        "has_text": "Choose a customer"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-slot",
+        "is": "field-error",
+        "has_text": "Price must be a number from 0 to 100000"
+      }
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "combobox",
+        "name": "Customer"
+      }
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "option",
+        "name": "Brackish Labs"
+      }
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Tax rate (%)"
+      },
+      "text": "10"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Description"
+      },
+      "text": "Microscope time"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Quantity"
+      },
+      "text": "2.5"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Unit price"
+      },
+      "text": "40"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Add line"
+      }
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Description",
+        "in": {
+          "role": "group",
+          "name": "Line 2"
+        }
+      },
+      "text": "Sample prep"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Quantity",
+        "in": {
+          "role": "group",
+          "name": "Line 2"
+        }
+      },
+      "text": "1"
+    },
+    {
+      "do": "fill",
+      "target": {
+        "label": "Unit price",
+        "in": {
+          "role": "group",
+          "name": "Line 2"
+        }
+      },
+      "text": "15.55"
+    },
+    {
+      "expect": "text",
+      "target": {
+        "attr": "data-total",
+        "is": "total"
+      },
+      "is": "$127.11"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name": "Create invoice"
+      }
+    },
+    {
+      "expect": "url",
+      "regex": "/invoices/[^/]+\\?created=1$"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "heading",
+        "name": "INV-0015"
+      }
+    },
+    {
+      "expect": "text",
+      "target": {
+        "attr": "data-total",
+        "is": "invoice"
+      },
+      "is": "$127.11"
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "cell",
+        "name": "Microscope time"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "role": "cell",
+        "name": "Sample prep"
+      }
+    }
+  ]
+}

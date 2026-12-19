@@ -1,0 +1,88 @@
+{
+  "case": "'x minutes ago' labels stay fresh after client-side navigation",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/dashboard"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "text",
+      "target": {
+        "tag": "time",
+        "in": {
+          "role": "listitem",
+          "has_text": "Invoice INV-0014 created",
+          "in": {
+            "testid": "activity"
+          }
+        }
+      },
+      "is": "5 minutes ago"
+    },
+    {
+      "do": "advance",
+      "ms": 7200000
+    },
+    {
+      "expect": "text",
+      "target": {
+        "tag": "time",
+        "in": {
+          "role": "listitem",
+          "has_text": "Invoice INV-0014 created",
+          "in": {
+            "testid": "activity"
+          }
+        }
+      },
+      "is": "2 hours ago"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "link",
+        "in": {
+          "role": "listitem",
+          "has_text": "Invoice INV-0014 created",
+          "in": {
+            "testid": "activity"
+          }
+        }
+      }
+    },
+    {
+      "expect": "url",
+      "glob": "**/invoices/inv_0014"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "text",
+      "target": {
+        "tag": "time",
+        "in": {
+          "text_prefix": "Created"
+        }
+      },
+      "is": "2 hours ago"
+    }
+  ]
+}

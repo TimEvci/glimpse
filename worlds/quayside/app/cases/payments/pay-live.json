@@ -1,0 +1,74 @@
+{
+  "case": "paying an invoice confirms it live, without a reload, and emails a receipt",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/inv_0010"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-live",
+      "is": "ready"
+    },
+    {
+      "do": "mark"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay "
+      }
+    },
+    {
+      "do": "advance",
+      "ms": 1000
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Invoice INV-0010 paid"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-payment-state",
+        "is": "paid"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-status",
+        "is": "paid"
+      }
+    },
+    {
+      "expect": "not_reloaded"
+    },
+    {
+      "expect": "http",
+      "get": "http://127.0.0.1:1080/api/messages?to=hello%40saltmarsh.test",
+      "path": "data",
+      "has": {
+        "subject": "Receipt for INV-0010"
+      }
+    }
+  ]
+}

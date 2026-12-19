@@ -1,7 +1,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 S="$(cd .. && pwd)"
-CASES="${CASES:-$S/glimpse-refapp/cases}"
+CASES="${CASES:-$(pwd)/worlds/quayside/app/cases}"
 L=worlds/quayside/layers.sh
 codesign -d --entitlements - target/release/linux 2>/dev/null | grep -q hypervisor || codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
 from="${1:-base}"
@@ -16,7 +16,7 @@ for layer in $from; do
   case "$layer" in
     base) sh worlds/quayside/stage.sh > /dev/null; sh "$L" initrd > /dev/null; step base base "target/qs-base$w" ;;
     svc) step svc svc "target/qs-base$w" "target/qs-svc$w" ;;
-    code) [ -n "${NO_NEXT_BUILD:-}" ] || (cd "$S/glimpse-refapp" && NEXT_TELEMETRY_DISABLED=1 NEXT_OUTPUT=standalone NEXT_DIST_DIR=.sandbox/glimpse-next pnpm exec next build > /dev/null)
+    code) [ -n "${NO_NEXT_BUILD:-}" ] || (cd "$(pwd)/worlds/quayside/app" && NEXT_TELEMETRY_DISABLED=1 NEXT_OUTPUT=standalone NEXT_DIST_DIR=.sandbox/glimpse-next pnpm exec next build > /dev/null)
       step code code "target/qs-svc$w" "target/qs-code$w" ;;
     app) x="${QUAYSIDE_BUGS:+-$QUAYSIDE_BUGS}$w"
       step "anon$x" app "target/qs-code$w" "target/qs-anon$x"

@@ -1,0 +1,74 @@
+{
+  "case": "a payment made elsewhere shows up live on an open page",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-live",
+      "is": "ready"
+    },
+    {
+      "do": "popup",
+      "url": "/invoices/inv_0011"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true,
+        "window": "popup"
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay ",
+        "window": "popup"
+      }
+    },
+    {
+      "do": "advance",
+      "ms": 1000
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "text": "Invoice INV-0011 paid"
+      }
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-status",
+        "is": "paid",
+        "in": {
+          "attr": "data-invoice",
+          "is": "INV-0011"
+        }
+      }
+    },
+    {
+      "do": "close_popup"
+    }
+  ]
+}
