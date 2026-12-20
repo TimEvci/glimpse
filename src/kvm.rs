@@ -1,4 +1,7 @@
 use std::ffi::{CString, c_char, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::backend::{Backend, Exit};
 
@@ -32,6 +35,7 @@ const IO_OUT: u8 = 1;
 
 const MSR_IA32_TSC: u32 = 0x10;
 const PIT_FREQ: u64 = 1_193_182;
+const SIGUSR1: i32 = 10;
 
 const BOOT_PARAMS_ADDR: u64 = 0x0000_7000;
 const CMDLINE_ADDR: u64 = 0x0002_0000;
@@ -50,8 +54,13 @@ unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
     -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn pthread_self() -> usize;
+    fn pthread_kill(thread: usize, sig: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
+
+extern "C" fn on_sigusr1(_: i32) {}
 
 fn errno() -> i32 {
     unsafe { *__errno_location() }
@@ -243,7 +252,7 @@ pub fn load_bzimage(
     let hdr_end = (0x202 + kernel[0x201] as usize).min(kernel.len()).min(4096);
     ram[bp + 0x1f1..bp + hdr_end].copy_from_slice(&kernel[0x1f1..hdr_end]);
     ram[bp + 0x210] = 0xff;
-    ram[bp + 0x211] |= 0x81;
+    ram[bp + 0x211] |= 0x01;
     ram[bp + 0x218..bp + 0x21c].copy_from_slice(&(initrd_addr as u32).to_le_bytes());
     ram[bp + 0x21c..bp + 0x220].copy_from_slice(&(initrd.len() as u32).to_le_bytes());
     ram[bp + 0x228..bp + 0x22c].copy_from_slice(&(CMDLINE_ADDR as u32).to_le_bytes());
@@ -812,6 +821,9 @@ pub struct Kvm {
     uart: Uart16550,
     pic: Pic8259,
     pit: Pit8254,
+    in_kvm: Arc<AtomicBool>,
+    stop_kicker: Arc<AtomicBool>,
+    kicker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Kvm {
@@ -1066,6 +1078,21 @@ impl Backend for Kvm {
         Self::setup_cpuid(kvm_fd, vcpu_fd, tsc_khz);
         let tsc_hz = tsc_khz as u64 * 1000;
 
+        unsafe { signal(SIGUSR1, on_sigusr1) };
+        let vcpu_thread = unsafe { pthread_self() };
+        let in_kvm = Arc::new(AtomicBool::new(false));
+        let stop_kicker = Arc::new(AtomicBool::new(false));
+        let in_kvm_bg = Arc::clone(&in_kvm);
+        let stop_bg = Arc::clone(&stop_kicker);
+        let kicker = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+                if in_kvm_bg.load(Ordering::Acquire) {
+                    unsafe { pthread_kill(vcpu_thread, SIGUSR1) };
+                }
+            }
+        });
+
         Self {
             kvm_fd,
             vm_fd,
@@ -1077,6 +1104,9 @@ impl Backend for Kvm {
             uart: Uart16550::new(),
             pic: Pic8259::new(),
             pit: Pit8254::new(tsc_hz),
+            in_kvm,
+            stop_kicker,
+            kicker: Some(kicker),
         }
     }
 
@@ -1200,9 +1230,17 @@ impl Backend for Kvm {
 
     fn run(&mut self) -> Exit {
         self.mmio_read_len = 0;
-        loop {
+        for _ in 0..256 {
             self.deliver_irq();
-            if let Err(e) = ctl(self.vcpu_fd, KVM_RUN, 0) {
+            let arm_kick = self.pit.ch0_deadline().is_some();
+            if arm_kick {
+                self.in_kvm.store(true, Ordering::Release);
+            }
+            let r = ctl(self.vcpu_fd, KVM_RUN, 0);
+            if arm_kick {
+                self.in_kvm.store(false, Ordering::Release);
+            }
+            if let Err(e) = r {
                 if e == 4 {
                     return Exit::Canceled;
                 }
@@ -1250,6 +1288,7 @@ impl Backend for Kvm {
                 r => return Exit::Error(format!("unexpected KVM exit {r}")),
             }
         }
+        Exit::Canceled
     }
 
     fn complete(&mut self, value: u64) {
@@ -1263,6 +1302,10 @@ impl Backend for Kvm {
     }
 
     fn destroy(&mut self) {
+        self.stop_kicker.store(true, Ordering::Relaxed);
+        if let Some(h) = self.kicker.take() {
+            let _ = h.join();
+        }
         unsafe {
             if !self.run.is_null() {
                 munmap(self.run.cast(), self.run_size);

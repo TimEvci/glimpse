@@ -1371,7 +1371,7 @@ fn boot(args: &[String]) -> ExitCode {
 
     #[cfg(target_arch = "x86_64")]
     let mut vm = {
-        let bootargs = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 noapic nolapic acpi=off nokaslr clocksource=tsc tsc=reliable loglevel=5 printk.devkmsg=on rdinit=/init";
+        let bootargs = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 noapic nolapic acpi=off nokaslr lpj=10000000 clocksource=tsc tsc=reliable loglevel=5 printk.devkmsg=on rdinit=/init";
         let layout =
             kvm::load_bzimage(ram_slice, &kernel, &initrd, bootargs).expect("load_bzimage");
         let mut vm = Vm::<Platform>::new(ram, clock, started);
