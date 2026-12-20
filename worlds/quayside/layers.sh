@@ -11,7 +11,9 @@ DIST=.sandbox/glimpse-next
 BASE=http://127.0.0.1:3100
 READY='document.documentElement.dataset.ready === "true"'
 export GLIMPSE_RAM_MB="${GLIMPSE_RAM_MB:-4096}"
-codesign -d --entitlements - target/release/linux 2>/dev/null | grep -q hypervisor || codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+if [ "$(uname -s)" = Darwin ]; then
+  codesign -d --entitlements - target/release/linux 2>/dev/null | grep -q hypervisor || codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+fi
 CPIO="${CPIO:-target/quayside.cpio}"
 step="$1"
 shift
@@ -20,8 +22,9 @@ case "$step" in
     preflight_build
     require_kernel "$KERNEL"
     [ -x "$ROOTFS/usr/bin/node" ] || ROOTFS="$ROOTFS" ALPINE_DIR="$ALPINE_DIR" sh worlds/quayside/rootfs.sh
-    (cd guest-init && "$CARGO" build --release --quiet)
-    python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init "$CPIO" --rootfs "$ROOTFS"
+    GUEST_TARGET="$(glimpse_musl_target)"
+    (cd guest-init && "$CARGO" build --release --quiet --target "$GUEST_TARGET")
+    python3 -I tools/mkinitrd.py "guest-init/target/$GUEST_TARGET/release/guest-init" "$CPIO" --rootfs "$ROOTFS"
     ls -la "$CPIO"
     ;;
   base)
