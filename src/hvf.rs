@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
-use crate::backend::{Backend, Exit, REG_PC, REG_X0, SYS_REG_MPIDR_EL1, SysRegAccess};
+use crate::backend::arm64::{Arm64Backend, REG_PC, REG_X0, SYS_REG_MPIDR_EL1, SysRegAccess};
+use crate::backend::{Backend, Exit};
 
 const EC_WFX: u64 = 0x01;
 const EC_HVC64: u64 = 0x16;
@@ -127,6 +128,59 @@ impl Backend for Hvf {
         ok("hv_vm_unmap", unsafe { ffi::hv_vm_unmap(guest, size) });
     }
 
+    fn counter_freq(&self) -> u64 {
+        self.freq
+    }
+
+    fn guest_counter(&self) -> u64 {
+        unsafe { ffi::mach_absolute_time() - self.offset }
+    }
+
+    fn set_guest_counter(&mut self, ticks: u64) {
+        self.offset = unsafe { ffi::mach_absolute_time() } - ticks;
+        ok("set_vtimer_offset", unsafe {
+            ffi::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset)
+        });
+    }
+
+    fn set_irq(&mut self, level: bool) {
+        ok("set_pending_interrupt", unsafe {
+            ffi::hv_vcpu_set_pending_interrupt(self.vcpu, ffi::INTERRUPT_IRQ, level)
+        });
+    }
+
+    fn run(&mut self) -> Exit {
+        self.pending = None;
+        ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
+        let exit = unsafe { &*self.exit };
+        match exit.reason {
+            ffi::EXIT_CANCELED => Exit::Canceled,
+            ffi::EXIT_VTIMER_ACTIVATED => Exit::TimerFired,
+            ffi::EXIT_EXCEPTION => {
+                self.decode(exit.exception.syndrome, exit.exception.physical_address)
+            }
+            r => Exit::Error(format!("unexpected exit reason {r}")),
+        }
+    }
+
+    fn destroy(&mut self) {
+        ok("hv_vcpu_destroy", unsafe {
+            ffi::hv_vcpu_destroy(self.vcpu)
+        });
+        ok("hv_vm_destroy", unsafe { ffi::hv_vm_destroy() });
+    }
+
+    fn complete(&mut self, value: u64) {
+        if let Some(p) = self.pending.take() {
+            if p.read && p.rt != 31 {
+                self.set_reg(REG_X0 + p.rt, value & p.mask);
+            }
+            self.step();
+        }
+    }
+}
+
+impl Arm64Backend for Hvf {
     fn reg(&self, r: u32) -> u64 {
         let mut v = 0;
         ok("get_reg", unsafe {
@@ -175,21 +229,6 @@ impl Backend for Hvf {
         ok("set_simd", ret as ffi::hv_return_t);
     }
 
-    fn counter_freq(&self) -> u64 {
-        self.freq
-    }
-
-    fn guest_counter(&self) -> u64 {
-        unsafe { ffi::mach_absolute_time() - self.offset }
-    }
-
-    fn set_guest_counter(&mut self, ticks: u64) {
-        self.offset = unsafe { ffi::mach_absolute_time() } - ticks;
-        ok("set_vtimer_offset", unsafe {
-            ffi::hv_vcpu_set_vtimer_offset(self.vcpu, self.offset)
-        });
-    }
-
     fn timer_masked(&self) -> bool {
         let mut masked = false;
         ok("get_vtimer_mask", unsafe {
@@ -202,42 +241,6 @@ impl Backend for Hvf {
         ok("set_vtimer_mask", unsafe {
             ffi::hv_vcpu_set_vtimer_mask(self.vcpu, masked)
         });
-    }
-
-    fn set_irq(&mut self, level: bool) {
-        ok("set_pending_interrupt", unsafe {
-            ffi::hv_vcpu_set_pending_interrupt(self.vcpu, ffi::INTERRUPT_IRQ, level)
-        });
-    }
-
-    fn run(&mut self) -> Exit {
-        self.pending = None;
-        ok("hv_vcpu_run", unsafe { ffi::hv_vcpu_run(self.vcpu) });
-        let exit = unsafe { &*self.exit };
-        match exit.reason {
-            ffi::EXIT_CANCELED => Exit::Canceled,
-            ffi::EXIT_VTIMER_ACTIVATED => Exit::TimerFired,
-            ffi::EXIT_EXCEPTION => {
-                self.decode(exit.exception.syndrome, exit.exception.physical_address)
-            }
-            r => Exit::Error(format!("unexpected exit reason {r}")),
-        }
-    }
-
-    fn destroy(&mut self) {
-        ok("hv_vcpu_destroy", unsafe {
-            ffi::hv_vcpu_destroy(self.vcpu)
-        });
-        ok("hv_vm_destroy", unsafe { ffi::hv_vm_destroy() });
-    }
-
-    fn complete(&mut self, value: u64) {
-        if let Some(p) = self.pending.take() {
-            if p.read && p.rt != 31 {
-                self.set_reg(REG_X0 + p.rt, value & p.mask);
-            }
-            self.step();
-        }
     }
 }
 

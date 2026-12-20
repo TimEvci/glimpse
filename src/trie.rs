@@ -361,7 +361,7 @@ pub fn run(args: &[String]) -> ExitCode {
         if pid == 0 {
             child(&run, || {
                 let dir = PathBuf::from(world);
-                let (cpu, gic) = read_state(&dir);
+                let (cpu, irq) = read_state(&dir);
                 use_snapshot_ram(&dir);
                 let mut vm = Vm::<Platform>::new(
                     map_snapshot(&dir),
@@ -370,7 +370,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 );
                 vm.quiet = std::env::var_os("GLIMPSE_GUEST_LOG").is_none();
                 vm.set_cpu_state(&cpu);
-                vm.gic = gic;
+                vm.set_irq_state(irq);
                 walk(&mut vm, &run, *root)
             });
         }
