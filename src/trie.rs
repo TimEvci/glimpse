@@ -82,6 +82,10 @@ impl Tokens {
     }
 }
 
+fn leaf_frames(stem: &str, branch: &str) -> PathBuf {
+    PathBuf::from("target/case-frames").join(stem).join(branch)
+}
+
 fn cost(lines: &[String]) -> u64 {
     lines
         .iter()
@@ -326,13 +330,14 @@ pub fn run(args: &[String]) -> ExitCode {
                 .entry(c.snapshot.clone())
                 .or_default()
                 .push(leaves.len());
+            let branch_frames = leaf_frames(&stem, &branch);
             leaves.push(Leaf {
                 case: i,
                 needles: c.memory_needles(&branch),
                 branch,
                 cost: cost(&lines),
                 lines,
-                frames: frames.clone(),
+                frames: branch_frames,
             });
         }
     }
@@ -431,5 +436,22 @@ pub fn run(args: &[String]) -> ExitCode {
         ExitCode::from(2)
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_frames_isolates_branches() {
+        let a = leaf_frames("pay-double-click", "once");
+        let b = leaf_frames("pay-double-click", "twice");
+        assert_eq!(a, PathBuf::from("target/case-frames/pay-double-click/once"));
+        assert_eq!(
+            b,
+            PathBuf::from("target/case-frames/pay-double-click/twice")
+        );
+        assert_ne!(a, b);
     }
 }
