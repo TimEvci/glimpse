@@ -1,6 +1,6 @@
 # Levers, one off at a time
 
-Quayside, M2 Pro, 3 runs per arm, wall seconds as min / median / max. All runs passed every case. Raw rows: `target/levers/results.tsv`, script: `tools/levers.py`.
+Quayside, M2 Pro, 3 runs per arm, wall seconds as min / median / max. All runs passed every case. Raw rows: `results-levers.tsv` (copied from the local `target/levers/results.tsv` of that measurement), script: `tools/levers.py`. Columns: arm, run, wall seconds, passed, total, exit code.
 
 | Arm | Switch | 27 cases (no relative-time) | 28 cases |
 | --- | --- | --- | --- |

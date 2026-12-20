@@ -1,9 +1,11 @@
 set -eu
 cd "$(dirname "$0")/../.."
+. ./tools/common.sh
 S="$(cd .. && pwd)"
 APP="${QUAYSIDE_APP:-$(pwd)/worlds/quayside/app}"
 STAGE="${STAGE:-target/quayside-stage}"
-ROOTFS="${ROOTFS:-$S/downloads/alpine/rootfs-quayside}"
+ALPINE_DIR="${ALPINE_DIR:-$S/downloads/alpine}"
+ROOTFS="${ROOTFS:-$ALPINE_DIR/rootfs-quayside}"
 KERNEL="${KERNEL:-$S/downloads/debian-kernel/linux}"
 DIST=.sandbox/glimpse-next
 BASE=http://127.0.0.1:3100
@@ -15,9 +17,10 @@ step="$1"
 shift
 case "$step" in
   initrd)
-    TC="$S/.toolchain"
-    export RUSTUP_HOME="$TC/rustup" CARGO_HOME="$TC/cargo"
-    (cd guest-init && "$CARGO_HOME/bin/cargo" build --release --quiet)
+    preflight_build
+    require_kernel "$KERNEL"
+    [ -x "$ROOTFS/usr/bin/node" ] || ROOTFS="$ROOTFS" ALPINE_DIR="$ALPINE_DIR" sh worlds/quayside/rootfs.sh
+    (cd guest-init && "$CARGO" build --release --quiet)
     python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init "$CPIO" --rootfs "$ROOTFS"
     ls -la "$CPIO"
     ;;
