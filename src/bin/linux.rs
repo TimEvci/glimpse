@@ -127,6 +127,7 @@ const UART: u64 = 0x0900_0000;
 const UART_SIZE: u64 = 0x1000;
 const DEV: u64 = 0x0a00_0000;
 const DEV_SIZE: u64 = 0x1000;
+const DEV_WARP: u64 = 0x48;
 const DONE: u64 = u64::MAX;
 const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
@@ -532,6 +533,9 @@ impl<B: Backend> Vm<B> {
         if off == 0x30 {
             return (self.inbox.len() - self.inbox_pos) as u64;
         }
+        if off == DEV_WARP {
+            return u64::from(self.clock == Clock::Jump);
+        }
         if off != 0 {
             return 0;
         }
@@ -589,6 +593,17 @@ impl<B: Backend> Vm<B> {
                 }
             }
             0x40 => self.fill_len = v as usize,
+            DEV_WARP => {
+                if self.clock == Clock::Jump && v > 0 {
+                    let ticks =
+                        u64::try_from((v as u128 * self.freq as u128) / 1_000).unwrap_or(u64::MAX);
+                    if ticks > 0 {
+                        self.stats.jumps += 1;
+                        self.stats.skipped_ticks = self.stats.skipped_ticks.saturating_add(ticks);
+                        self.set_guest_now(self.guest_now().saturating_add(ticks));
+                    }
+                }
+            }
             0x20 => {
                 self.blob.clear();
                 self.blob_len = v as usize;
@@ -1811,5 +1826,87 @@ mod tests {
             std::fs::read(tmp.join("one.raw")).unwrap()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct FakeBackend {
+        freq: u64,
+        counter: u64,
+    }
+
+    impl Backend for FakeBackend {
+        const ID: &'static str = "fake";
+        fn new() -> Self {
+            Self {
+                freq: 24_000_000,
+                counter: 1_000_000,
+            }
+        }
+        fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
+        fn reg(&self, _r: u32) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _r: u32, _v: u64) {}
+        fn sys_reg(&self, _id: u16) -> Option<u64> {
+            None
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            false
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            self.freq
+        }
+        fn guest_counter(&self) -> u64 {
+            self.counter
+        }
+        fn set_guest_counter(&mut self, ticks: u64) {
+            self.counter = ticks;
+        }
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+        fn run(&mut self) -> Exit {
+            Exit::Canceled
+        }
+        fn complete(&mut self, _value: u64) {}
+        fn destroy(&mut self) {}
+    }
+
+    #[test]
+    fn clock_warp_advances_counter_and_stats_in_jump_mode() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        assert_eq!(vm.dev_read(DEV_WARP), 1);
+        let start = vm.guest_now();
+
+        vm.dev_write(DEV_WARP, 0);
+        assert_eq!(vm.guest_now(), start);
+        assert_eq!(vm.stats.jumps, 0);
+        assert_eq!(vm.stats.skipped_ticks, 0);
+
+        for _ in 0..24 {
+            vm.dev_write(DEV_WARP, 300_000);
+        }
+        let expected_ticks = 7_200 * 24_000_000;
+        assert_eq!(vm.guest_now(), start + expected_ticks);
+        assert_eq!(vm.stats.jumps, 24);
+        assert_eq!(vm.stats.skipped_ticks, expected_ticks);
+    }
+
+    #[test]
+    fn clock_warp_is_noop_in_real_mode() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Real, Instant::now());
+        assert_eq!(vm.dev_read(DEV_WARP), 0);
+        let start = vm.guest_now();
+
+        vm.dev_write(DEV_WARP, 300_000);
+        assert_eq!(vm.guest_now(), start);
+        assert_eq!(vm.stats.jumps, 0);
+        assert_eq!(vm.stats.skipped_ticks, 0);
     }
 }
