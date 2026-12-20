@@ -503,12 +503,17 @@ impl Browser {
             let q = self
                 .eval_str("__glimpse.quiet()", false)
                 .unwrap_or_default();
+            while let Ok(m) = self.cdp_in.try_recv() {
+                self.on_event(&m);
+            }
             rounds += 1;
             let waiting = self
                 .inflight
                 .values()
-                .any(|r| !r.responded || r.last.elapsed() < SETTLE_WINDOW);
-            if !waiting && q == last && q.ends_with(" idle") {
+                .any(|r| !r.responded || r.last.elapsed() < SETTLE_WINDOW)
+                || self.net_active.elapsed() < SETTLE_WINDOW;
+            let has_popup = q.contains(" popup ");
+            if !waiting && q.ends_with(" idle") && (!has_popup || q == last) {
                 log(kmsg, &format!("settled after {rounds} rounds"));
                 return Some(());
             }
@@ -990,7 +995,7 @@ impl Browser {
     }
 }
 
-const SETTLE_WINDOW: Duration = Duration::from_millis(400);
+const SETTLE_WINDOW: Duration = Duration::from_millis(50);
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
