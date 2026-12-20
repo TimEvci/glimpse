@@ -14,6 +14,18 @@ export const MEMBER_STATE = ".data/e2e-auth/member.json";
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
 export const test = base.extend<{ networkGuard: string[] }>({
+  ...(process.env.GLIMPSE_CDP_URL
+    ? {
+        browser: [
+          async ({ playwright }, use) => {
+            const browser = await playwright.chromium.connectOverCDP(process.env.GLIMPSE_CDP_URL!);
+            await use(browser);
+            await browser.close();
+          },
+          { scope: "worker" as const },
+        ],
+      }
+    : {}),
   networkGuard: [
     async ({ context }, use) => {
       const blocked: string[] = [];
