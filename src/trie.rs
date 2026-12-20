@@ -22,37 +22,65 @@ struct Tree {
     nodes: Vec<Node>,
 }
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(target_os = "macos")]
+type Nfds = u32;
+#[cfg(not(target_os = "macos"))]
+type Nfds = usize;
+
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(not(target_os = "macos"))]
+const O_NONBLOCK: i32 = 0x0800;
+
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const POLLIN: i16 = 0x0001;
+const WNOHANG: i32 = 1;
+
+unsafe extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
 static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Tokens(i32, i32);
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        unsafe {
+            close(self.0);
+            close(self.1);
+        }
+    }
+}
 
 impl Tokens {
     fn new(n: usize) -> Tokens {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { os::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+        let flags = unsafe { fcntl(fds[0], F_GETFL) };
+        assert!(flags >= 0, "fcntl F_GETFL");
+        assert_eq!(
+            unsafe { fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) },
+            0,
+            "fcntl F_SETFL"
+        );
         let t = Tokens(fds[0], fds[1]);
         for _ in 0..n {
-            t.release();
+            t.put();
         }
         t
     }
-    fn acquire(&self) {
-        let mut b = 0u8;
-        loop {
-            match unsafe { os::read(self.0, (&mut b as *mut u8).cast(), 1) } {
-                1 => break,
-                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
-                }
-                n => panic!(
-                    "job token read returned {n}: {}",
-                    std::io::Error::last_os_error()
-                ),
-            }
-        }
-        HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn release(&self) {
-        HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    fn put(&self) {
         let b = 0u8;
         loop {
             match unsafe { os::write(self.1, (&b as *const u8).cast(), 1) } {
@@ -66,6 +94,76 @@ impl Tokens {
             }
         }
     }
+    fn reap_ready(&self, pids: &mut Vec<i32>) -> bool {
+        let mut returned = false;
+        let mut i = 0;
+        while i < pids.len() {
+            let pid = pids[i];
+            let mut status = 0;
+            let r = loop {
+                let r = unsafe { os::waitpid(pid, &mut status, WNOHANG) };
+                if r == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                break r;
+            };
+            if r == pid {
+                pids.swap_remove(i);
+                let signal = status & 0x7f;
+                if signal != 0 && signal != 0x7f {
+                    eprintln!(
+                        "trie: process {pid} died by signal {signal}; its job token is returned"
+                    );
+                    self.put();
+                    returned = true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        returned
+    }
+    fn take(&self, pids: &mut Vec<i32>) {
+        let mut b = 0u8;
+        loop {
+            match unsafe { os::read(self.0, (&mut b as *mut u8).cast(), 1) } {
+                1 => break,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                }
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock => {
+                    if !pids.is_empty() && self.reap_ready(pids) {
+                        continue;
+                    }
+                    let mut pfd = PollFd {
+                        fd: self.0,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let timeout = if pids.is_empty() { -1 } else { 20 };
+                    let r = unsafe { poll(&mut pfd, 1, timeout) };
+                    if r == -1
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        panic!("job token poll failed: {}", std::io::Error::last_os_error());
+                    }
+                }
+                n => panic!(
+                    "job token read returned {n}: {}",
+                    std::io::Error::last_os_error()
+                ),
+            }
+        }
+    }
+    fn acquire(&self, pids: &mut Vec<i32>) {
+        self.take(pids);
+        HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn release(&self) {
+        HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.put();
+    }
     fn wait(&self, pids: Vec<i32>) {
         for pid in pids {
             let mut status = 0;
@@ -76,9 +174,26 @@ impl Tokens {
             let signal = status & 0x7f;
             if signal != 0 && signal != 0x7f {
                 eprintln!("trie: process {pid} died by signal {signal}; its job token is returned");
-                self.release();
+                self.put();
             }
         }
+    }
+    #[cfg(test)]
+    fn drain_count(&self) -> usize {
+        let mut count = 0;
+        let mut b = 0u8;
+        loop {
+            match unsafe { os::read(self.0, (&mut b as *mut u8).cast(), 1) } {
+                1 => count += 1,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                }
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                n => panic!("drain_count read returned {n}"),
+            }
+        }
+        count
     }
 }
 
@@ -206,14 +321,41 @@ struct Run<'a> {
     out: &'a Path,
 }
 
-fn child(r: &Run, body: impl FnOnce()) -> ! {
-    r.tokens.acquire();
+fn child(tokens: &Tokens, body: impl FnOnce()) -> ! {
+    HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
     if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
-        r.tokens.release();
+        tokens.release();
     }
     let _ = std::io::stdout().flush();
     unsafe { os::_exit(0) }
+}
+
+fn fork_branch(tokens: &Tokens, children: &[usize], mut run_child: impl FnMut(usize)) {
+    let Some((&last, init)) = children.split_last() else {
+        return;
+    };
+    let mut pids = Vec::with_capacity(init.len());
+    for &c in init {
+        tokens.take(&mut pids);
+        let _ = std::io::stdout().flush();
+        let pid = unsafe { os::fork() };
+        if pid < 0 {
+            tokens.put();
+            eprintln!("trie: fork failed: {}", std::io::Error::last_os_error());
+            break;
+        }
+        if pid == 0 {
+            child(tokens, || run_child(c));
+        }
+        pids.push(pid);
+    }
+    tokens.acquire(&mut pids);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_child(last)));
+    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
+        tokens.release();
+    }
+    tokens.wait(pids);
 }
 
 fn walk(vm: &mut Vm<Platform>, r: &Run, n: usize) {
@@ -250,25 +392,12 @@ fn walk(vm: &mut Vm<Platform>, r: &Run, n: usize) {
             vm.cpu.unmap_ram(RAM_BASE, ram_size());
             vm.cpu.destroy();
             r.tokens.release();
-            let _ = std::io::stdout().flush();
-            let mut pids = Vec::new();
-            for &c in children {
-                let pid = unsafe { os::fork() };
-                if pid < 0 {
-                    eprintln!("trie: fork failed: {}", std::io::Error::last_os_error());
-                    break;
-                }
-                if pid == 0 {
-                    child(r, || {
-                        vm.cpu = Platform::new();
-                        vm.cpu.map_ram(vm.ram, RAM_BASE, ram_size());
-                        vm.set_cpu_state(&state);
-                        walk(vm, r, c)
-                    });
-                }
-                pids.push(pid);
-            }
-            r.tokens.wait(pids);
+            fork_branch(r.tokens, children, |c| {
+                vm.cpu = Platform::new();
+                vm.cpu.map_ram(vm.ram, RAM_BASE, ram_size());
+                vm.set_cpu_state(&state);
+                walk(vm, r, c)
+            });
         }
     }
 }
@@ -353,13 +482,17 @@ pub fn run(args: &[String]) -> ExitCode {
         tokens: &tokens,
         out: &out,
     };
-    let _ = std::io::stdout().flush();
     let mut pids = Vec::new();
     for (world, root) in &roots {
+        tokens.take(&mut pids);
+        let _ = std::io::stdout().flush();
         let pid = unsafe { os::fork() };
-        assert!(pid >= 0, "fork failed");
+        if pid < 0 {
+            tokens.put();
+            panic!("fork failed: {}", std::io::Error::last_os_error());
+        }
         if pid == 0 {
-            child(&run, || {
+            child(&tokens, || {
                 let dir = PathBuf::from(world);
                 let (cpu, gic) = read_state(&dir);
                 use_snapshot_ram(&dir);
@@ -431,5 +564,170 @@ pub fn run(args: &[String]) -> ExitCode {
         ExitCode::from(2)
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    const MAP_SHARED: i32 = 0x01;
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: i32 = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: i32 = 0x20;
+    const SIGKILL: i32 = 9;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[repr(C)]
+    struct Shared {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        last_leaf_pid: AtomicI32,
+        visited: [AtomicUsize; 32],
+    }
+
+    struct SharedMap(*mut Shared);
+
+    impl SharedMap {
+        fn new() -> Self {
+            let ptr = unsafe {
+                os::mmap(
+                    std::ptr::null_mut(),
+                    std::mem::size_of::<Shared>(),
+                    PROT_RW,
+                    MAP_SHARED | MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            assert!(ptr as isize != -1, "mmap shared test state");
+            Self(ptr.cast())
+        }
+        fn get(&self) -> &Shared {
+            unsafe { &*self.0 }
+        }
+    }
+
+    impl Drop for SharedMap {
+        fn drop(&mut self) {
+            unsafe {
+                os::munmap(self.0.cast(), std::mem::size_of::<Shared>());
+            }
+        }
+    }
+
+    fn walk_mock(
+        tokens: &Tokens,
+        tree: &[Vec<usize>],
+        shared: &Shared,
+        node: usize,
+        crash_node: Option<usize>,
+        panic_node: Option<usize>,
+    ) {
+        let cur = shared.active.fetch_add(1, Ordering::SeqCst) + 1;
+        shared.peak.fetch_max(cur, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        if crash_node == Some(node) {
+            shared.active.fetch_sub(1, Ordering::SeqCst);
+            unsafe {
+                kill(std::process::id() as i32, SIGKILL);
+            }
+        }
+        if panic_node == Some(node) {
+            shared.active.fetch_sub(1, Ordering::SeqCst);
+            panic!("simulated branch panic");
+        }
+        match tree[node].as_slice() {
+            [] => {
+                shared.visited[node].fetch_add(1, Ordering::SeqCst);
+                if node == tree.len() - 1 {
+                    shared
+                        .last_leaf_pid
+                        .store(std::process::id() as i32, Ordering::SeqCst);
+                }
+                shared.active.fetch_sub(1, Ordering::SeqCst);
+            }
+            [only] => {
+                shared.active.fetch_sub(1, Ordering::SeqCst);
+                walk_mock(tokens, tree, shared, *only, crash_node, panic_node);
+            }
+            children => {
+                shared.active.fetch_sub(1, Ordering::SeqCst);
+                tokens.release();
+                fork_branch(tokens, children, |c| {
+                    walk_mock(tokens, tree, shared, c, crash_node, panic_node);
+                });
+            }
+        }
+    }
+
+    fn run_tree(jobs: usize, crash_node: Option<usize>, panic_node: Option<usize>) {
+        let tree: Vec<Vec<usize>> = vec![
+            vec![1, 2, 3],
+            vec![4, 5],
+            vec![6, 7, 8],
+            vec![9, 10],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        let shared = SharedMap::new();
+        let tokens = Tokens::new(jobs);
+        let parent_pid = std::process::id() as i32;
+        let mut pids = Vec::new();
+        tokens.acquire(&mut pids);
+        walk_mock(&tokens, &tree, shared.get(), 0, crash_node, panic_node);
+        if HOLDING.load(Ordering::SeqCst) {
+            tokens.release();
+        }
+        assert!(
+            shared.get().peak.load(Ordering::SeqCst) <= jobs,
+            "peak concurrency {} exceeded jobs {}",
+            shared.get().peak.load(Ordering::SeqCst),
+            jobs
+        );
+        if crash_node.is_none() && panic_node.is_none() {
+            assert_eq!(
+                shared.get().last_leaf_pid.load(Ordering::SeqCst),
+                parent_pid,
+                "last child chain should run in parent process"
+            );
+        }
+        for leaf in 4..=10 {
+            let expected = if crash_node == Some(leaf) || panic_node == Some(leaf) {
+                0
+            } else {
+                1
+            };
+            assert_eq!(
+                shared.get().visited[leaf].load(Ordering::SeqCst),
+                expected,
+                "leaf {leaf} visit count mismatch for jobs={jobs}"
+            );
+        }
+        assert_eq!(
+            tokens.drain_count(),
+            jobs,
+            "all job tokens must be returned for jobs={jobs}"
+        );
+    }
+
+    #[test]
+    fn token_gated_scheduling() {
+        run_tree(1, None, None);
+        run_tree(4, None, None);
+        run_tree(1, Some(4), None);
+        run_tree(4, Some(6), None);
+        run_tree(1, None, Some(5));
+        run_tree(4, None, Some(7));
     }
 }
