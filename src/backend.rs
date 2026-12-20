@@ -51,6 +51,19 @@ pub trait Backend: Sized {
     fn timer_masked(&self) -> bool;
     fn set_timer_masked(&mut self, masked: bool);
     fn set_irq(&mut self, level: bool);
+    fn take_console(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn has_pending_irq(&self) -> bool {
+        false
+    }
+    fn interrupts_enabled(&self) -> bool {
+        true
+    }
+    fn pit_deadline(&self) -> Option<u64> {
+        None
+    }
+    fn fire_pit(&mut self, _now: u64) {}
     fn run(&mut self) -> Exit;
     fn complete(&mut self, value: u64);
     /// Destroys the VM and its vCPU so that the process can fork; call `unmap_ram` first.

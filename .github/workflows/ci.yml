@@ -44,6 +44,69 @@ jobs:
           cargo clippy -- -D warnings
           cargo build --release
 
+  kvm-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check formatting, lint, and unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --bin linux -- -D warnings
+          cargo test --bin linux
+          cargo build --release --bin linux
+
+      - name: Install x86_64-unknown-linux-musl target
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Cache x86-64 kernel and initrd
+        uses: actions/cache@v4
+        id: guest-cache
+        with:
+          path: |
+            .cache/bzImage
+            .cache/initrd-x86_64.cpio
+          key: x86_64-guest-v1-${{ hashFiles('guest-init/src/**', 'guest-init/Cargo.toml', 'tools/mkinitrd.py') }}
+          restore-keys: |
+            x86_64-guest-v1-
+
+      - name: Prepare x86-64 kernel and initrd
+        run: |
+          mkdir -p .cache
+          if [ ! -f .cache/bzImage ]; then
+            curl -fsSL -o .cache/bzImage https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux
+            sha256sum .cache/bzImage
+          fi
+          if [ "${{ steps.guest-cache.outputs.cache-hit }}" != "true" ] || [ ! -f .cache/initrd-x86_64.cpio ]; then
+            (cd guest-init && cargo build --release --target x86_64-unknown-linux-musl)
+            python3 -I tools/mkinitrd.py guest-init/target/x86_64-unknown-linux-musl/release/guest-init .cache/initrd-x86_64.cpio
+          fi
+
+      - name: Boot x86-64 Linux and verify Clock::Jump sleep
+        run: |
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm
+          GLIMPSE_RAM_MB=512 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000 | tee target/kvm-boot.log
+          grep -q "^bench: boot backend=kvm-x86_64 clock=jump" target/kvm-boot.log
+          grep -q "^stopped: journey done" target/kvm-boot.log
+
+      - name: Determinism check (20 runs)
+        run: |
+          pass=0
+          t_start=$(date +%s%3N)
+          for i in $(seq 1 20); do
+            out=$(GLIMPSE_RAM_MB=512 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000)
+            if ! echo "$out" | grep -q "^stopped: journey done"; then
+              echo "FAIL: run $i did not pass"
+              echo "$out"
+              exit 1
+            fi
+            pass=$((pass + 1))
+          done
+          t_end=$(date +%s%3N)
+          total_ms=$((t_end - t_start))
+          echo "bench: determinism backend=kvm-x86_64 runs=20 passed=$pass total_ms=$total_ms"
+
   macos:
     runs-on: macos-latest
     steps:
