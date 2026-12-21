@@ -13,7 +13,7 @@ GitHub Actions on `ubuntu-latest` has KVM. For x86-64 back end work, the PR's CI
 ## Bench protocol (the Mac verifier follows it)
 
 - Quiet machine: load average under 4 before each run.
-- 3 runs per arm. Report min, median and max.
+- 5 rounds. Each round runs both arms back to back, and the arm that goes first alternates between rounds. Report min, median and max per arm.
 - Report wall seconds and CPU seconds (`/usr/bin/time -p`: user plus sys). CPU seconds rank first because the suite is CPU-bound.
 - Commands:
   - suite: `python3 tools/cases.py worlds/quayside/app/cases --jobs 10`
