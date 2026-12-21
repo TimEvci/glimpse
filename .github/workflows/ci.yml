@@ -86,7 +86,7 @@ jobs:
         run: |
           ls -l /dev/kvm
           sudo chmod 666 /dev/kvm
-          GLIMPSE_RAM_MB=512 GLIMPSE_TIMEOUT_S=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000 | tee target/kvm-boot.log
+          GLIMPSE_RAM_MB=512 GLIMPSE_VM_TIMEOUT_SECS=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000 | tee target/kvm-boot.log
           grep -q "^bench: boot backend=kvm-x86_64 clock=jump" target/kvm-boot.log
           grep -q "^stopped: journey done" target/kvm-boot.log
 
@@ -95,7 +95,7 @@ jobs:
           pass=0
           t_start=$(date +%s%3N)
           for i in $(seq 1 20); do
-            out=$(GLIMPSE_RAM_MB=512 GLIMPSE_TIMEOUT_S=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000)
+            out=$(GLIMPSE_RAM_MB=512 GLIMPSE_VM_TIMEOUT_SECS=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000)
             if ! echo "$out" | grep -q "^stopped: journey done"; then
               echo "FAIL: run $i did not pass"
               echo "$out"
