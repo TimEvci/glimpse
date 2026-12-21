@@ -287,10 +287,6 @@
       if (docBusy(document)) reasons.push("doc");
       return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, "busy(" + reasons.join(",") + ") " + performance.now()].join(" ");
     }
-    const since = performance.now() - lastMutation;
-    if (since < QUIET_MS) {
-      await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
-    }
     await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
     const idle = await new Promise((r) => {
       const t = setTimeout(() => r(false), 200);
@@ -299,6 +295,15 @@
         r(true);
       });
     });
+    const settleStart = performance.now();
+    const waitCap = settleStart + 1000;
+    while (performance.now() < waitCap) {
+      const ref = Math.max(settleStart, lastMutation);
+      const since = performance.now() - ref;
+      if (since >= QUIET_MS) break;
+      if (docBusy(document) || popupState().busy || location.href !== startHref) break;
+      await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
+    }
     pop = popupState();
     const ready = document.documentElement?.getAttribute("data-ready") ?? "";
     const reasons = [];
