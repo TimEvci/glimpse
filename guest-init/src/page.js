@@ -162,8 +162,9 @@
     switch (c.expect) {
       case "url": {
         const u = location.href;
-        const ok = c.glob ? glob(c.glob).test(u) : new RegExp(c.regex).test(u);
-        return ok ? "ok" : "url is " + u;
+        if (typeof c.glob === "string" && c.glob.length) return glob(c.glob).test(u) ? "ok" : "url is " + u;
+        if (typeof c.regex === "string" && c.regex.length) return new RegExp(c.regex).test(u) ? "ok" : "url is " + u;
+        return "no rule";
       }
       case "visible": {
         const list = find(t);
