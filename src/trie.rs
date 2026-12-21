@@ -205,6 +205,7 @@ fn cost(lines: &[String]) -> u64 {
         .iter()
         .map(|l| {
             l.strip_prefix("advance ")
+                .or_else(|| l.strip_prefix("warp "))
                 .and_then(|ms| ms.parse().ok())
                 .unwrap_or(0)
                 + 500
@@ -558,6 +559,50 @@ mod tests {
         assert_ne!(frame_dirs[0], frame_dirs[1]);
         assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/once")));
         assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/twice")));
+    }
+
+    #[test]
+    fn warp_line_counts_toward_trie_cost() {
+        let warp_lines = vec!["warp 7200000".to_string()];
+        let advance_lines = vec!["advance 7200000".to_string()];
+        assert_eq!(cost(&warp_lines), 7_200_500);
+        assert_eq!(cost(&warp_lines), cost(&advance_lines));
+
+        let plain = json::Json::parse(
+            r#"{
+                "case": "plain",
+                "world": { "snapshot": "target/snap-warm", "base": "http://127.0.0.1:3100" },
+                "actions": [
+                    { "do": "navigate", "url": "/dashboard" },
+                    { "do": "shot", "name": "a" },
+                    { "do": "shot", "name": "b" }
+                ]
+            }"#,
+        )
+        .expect("valid JSON");
+        let warped = json::Json::parse(
+            r#"{
+                "case": "relative-time",
+                "world": { "snapshot": "target/snap-warm", "base": "http://127.0.0.1:3100" },
+                "actions": [
+                    { "do": "navigate", "url": "/dashboard" },
+                    { "do": "warp", "ms": 7200000 }
+                ]
+            }"#,
+        )
+        .expect("valid JSON");
+        let c0 = case::Case::from_json(&plain).expect("valid case");
+        let c1 = case::Case::from_json(&warped).expect("valid case");
+        let files = vec![
+            "cases/plain.json".to_string(),
+            "cases/relative-time.json".to_string(),
+        ];
+        let (tree, roots) = build_tree(&files, &[&c0, &c1]);
+        assert_eq!(roots.len(), 1);
+        let root = &tree.nodes[roots[0].1];
+        assert_eq!(root.children.len(), 2);
+        let first_leaf = tree.nodes[root.children[0]].leaves[0];
+        assert_eq!(tree.leaves[first_leaf].case, 1);
     }
 
     #[test]
