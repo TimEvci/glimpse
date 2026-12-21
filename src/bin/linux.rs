@@ -112,9 +112,14 @@ mod os {
             "statvfs {}",
             dir.display()
         );
-        #[allow(clippy::unnecessary_cast)]
-        let avail = st.bavail as u64;
-        avail * st.frsize
+        #[cfg(target_os = "macos")]
+        {
+            st.bavail as u64 * st.frsize
+        }
+        #[cfg(target_os = "linux")]
+        {
+            st.bavail * st.frsize
+        }
     }
     unsafe extern "C" {}
     pub const MINCORE_DIRTY: u8 = 0x4 | 0x20 | 0x40 | 0x80;
@@ -530,17 +535,17 @@ impl<B: Backend> Vm<B> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn idle(&mut self) -> Result<(), String> {
+    fn idle(&mut self) {
         self.stats.wfi += 1;
         if self.gic.irq_line() {
-            return Ok(());
+            return;
         }
         let ctl = self.sys_reg(SYS_REG_CNTV_CTL_EL0);
         let armed = ctl & 0b11 == 0b01;
         let deadline = self.sys_reg(SYS_REG_CNTV_CVAL_EL0);
         let now = self.guest_now();
         if !armed || deadline <= now {
-            return Ok(());
+            return;
         }
         match self.clock {
             Clock::Jump => {
@@ -554,7 +559,6 @@ impl<B: Backend> Vm<B> {
                 ));
             }
         }
-        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -600,6 +604,7 @@ impl<B: Backend> Vm<B> {
         Ok(())
     }
 
+    #[inline(always)]
     fn console_byte(&mut self, b: u8) {
         if b == b'\n' {
             if let Some(rest) = String::from_utf8_lossy(&self.line)
@@ -956,6 +961,9 @@ impl<B: Backend> Vm<B> {
                     self.stats.vtimer_exits += 1;
                     self.gic.raise(gic::VTIMER_INTID);
                 }
+                #[cfg(target_arch = "aarch64")]
+                Exit::Idle => self.idle(),
+                #[cfg(target_arch = "x86_64")]
                 Exit::Idle => self.idle()?,
                 Exit::Hypercall => {
                     if let Some(why) = self.psci() {
