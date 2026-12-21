@@ -278,31 +278,36 @@
     }
     const startMutations = mutations;
     const startHref = location.href;
+    let pop = popupState();
+    if (docBusy(document) || pop.busy) {
+      const ready = document.documentElement?.getAttribute("data-ready") ?? "";
+      const reasons = [];
+      if (pop.busy) reasons.push("popup");
+      if (docBusy(document)) reasons.push("doc");
+      return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, "busy(" + reasons.join(",") + ") " + performance.now()].join(" ");
+    }
+    const since = performance.now() - lastMutation;
+    if (since < QUIET_MS) {
+      await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
+    }
+    await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
     const idle = await new Promise((r) => {
-      const t = setTimeout(() => r(false), 1000);
+      const t = setTimeout(() => r(false), 200);
       requestIdleCallback(() => {
         clearTimeout(t);
         r(true);
       });
     });
-    let pop = popupState();
-    if (idle && !docBusy(document) && !pop.busy) {
-      const since = performance.now() - lastMutation;
-      if (since < QUIET_MS) {
-        await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
-      }
-      await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
-      pop = popupState();
-    }
+    pop = popupState();
     const ready = document.documentElement?.getAttribute("data-ready") ?? "";
-    const busy =
-      !idle ||
-      pop.busy ||
-      mutations !== startMutations ||
-      location.href !== startHref ||
-      performance.now() - lastMutation < QUIET_MS ||
-      docBusy(document);
-    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, busy ? "busy " + performance.now() : "idle"].join(" ");
+    const reasons = [];
+    if (!idle) reasons.push("idle");
+    if (pop.busy) reasons.push("popup");
+    if (mutations !== startMutations) reasons.push("mut");
+    if (location.href !== startHref) reasons.push("href");
+    if (performance.now() - lastMutation < QUIET_MS) reasons.push("recent");
+    if (docBusy(document)) reasons.push("doc");
+    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, reasons.length ? "busy(" + reasons.join(",") + ") " + performance.now() : "idle"].join(" ");
   }
   function popup(url) {
     popupUrl = url;
