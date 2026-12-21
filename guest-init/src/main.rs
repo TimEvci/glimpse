@@ -80,6 +80,10 @@ fn is_missing_glimpse(response: &str) -> bool {
         && response.contains("__glimpse")
 }
 
+fn navigate_error(response: &str) -> Option<String> {
+    str_field(response, "errorText")
+}
+
 fn drain_cdp_messages(buf: &mut Vec<u8>, mut emit: impl FnMut(String) -> bool) -> bool {
     let mut pos = 0;
     while let Some(rel) = buf[pos..].iter().position(|&b| b == 0) {
@@ -469,54 +473,52 @@ impl Browser {
         Some(())
     }
 
-    fn point(&mut self, kmsg: &mut File, target: &str) -> Option<Option<(f64, f64)>> {
+    fn point(&mut self, kmsg: &mut File, target: &str) -> Result<Option<(f64, f64)>, String> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            let v = self.eval_str(&format!("__glimpse.point({target})"), true)?;
+            let v = self
+                .eval_str(&format!("__glimpse.point({target})"), true)
+                .ok_or_else(|| format!("point eval failed for {target}"))?;
             if v == "clicked" {
-                return Some(None);
+                return Ok(None);
             }
             if let Some(p) = v
                 .split_once(',')
                 .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
             {
-                return Some(Some(p));
+                return Ok(Some(p));
             }
             if Instant::now() >= until {
-                log(kmsg, &format!("error {v}"));
-                let _ = self.try_action(kmsg, "savefull failed");
-                return None;
+                return Err(v);
             }
             if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
-                self.console_line(kmsg, &line)?;
+                self.console_line(kmsg, &line)
+                    .ok_or_else(|| format!("point console handler failed for {target}"))?;
             }
         }
     }
 
-    fn check(&mut self, kmsg: &mut File, check: &str, http: Option<(&str, &str)>) -> Option<()> {
+    fn check(&mut self, check: &str, http: Option<(&str, &str)>) -> Result<(), String> {
         let body = match http {
             Some((url, header)) => http_get(url, header).unwrap_or_default(),
             None => String::new(),
         };
-        let v = self.eval_str(
-            &format!("__glimpse.check({check}, \"{}\")", json_esc(&body)),
-            false,
-        )?;
+        let v = self
+            .eval_str(
+                &format!("__glimpse.check({check}, \"{}\")", json_esc(&body)),
+                false,
+            )
+            .ok_or_else(|| format!("check eval failed: {check}"))?;
         if v == "ok" {
-            return Some(());
+            return Ok(());
         }
         let page = self
             .eval_str("__glimpse.quiet()", false)
             .unwrap_or_default();
-        log(
-            kmsg,
-            &format!(
-                "error check failed: {check} -> {v}; page {page}, {} requests in flight",
-                self.inflight.len()
-            ),
-        );
-        let _ = self.try_action(kmsg, "savefull failed");
-        None
+        Err(format!(
+            "check failed: {check} -> {v}; page {page}, {} requests in flight",
+            self.inflight.len()
+        ))
     }
 
     fn expect(
@@ -525,7 +527,7 @@ impl Browser {
         ms: u64,
         check: &str,
         http: Option<(&str, &str)>,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         let until = Instant::now() + Duration::from_millis(ms);
         let mut last = String::new();
         loop {
@@ -540,23 +542,22 @@ impl Browser {
                 )
                 .unwrap_or(last);
             if last == "ok" {
-                return Some(());
+                return Ok(());
             }
             if Instant::now() >= until {
-                log(kmsg, &format!("error expect failed: {check} -> {last}"));
-                let _ = self.try_action(kmsg, "savefull failed");
-                return None;
+                return Err(format!("expect failed: {check} -> {last}"));
             }
             if let Ok(line) = self
                 .console
                 .recv_timeout(Duration::from_millis(if http.is_some() { 100 } else { 20 }))
             {
-                self.console_line(kmsg, &line)?;
+                self.console_line(kmsg, &line)
+                    .ok_or_else(|| format!("expect console handler failed: {check}"))?;
             }
         }
     }
 
-    fn settle(&mut self, kmsg: &mut File) -> Option<()> {
+    fn settle(&mut self, kmsg: &mut File) -> Result<(), String> {
         let until = Instant::now() + Duration::from_secs(30);
         let mut last = String::new();
         let mut rounds = 0;
@@ -574,7 +575,7 @@ impl Browser {
                 .any(|r| !r.responded || r.last.elapsed() < SETTLE_WINDOW);
             if !waiting && q == last && q.ends_with(" idle") {
                 log(kmsg, &format!("settled after {rounds} rounds"));
-                return Some(());
+                return Ok(());
             }
             last = q;
             if Instant::now() >= until {
@@ -584,15 +585,10 @@ impl Browser {
                     .map(|r| r.url.as_str())
                     .take(5)
                     .collect();
-                log(
-                    kmsg,
-                    &format!(
-                        "error did not settle in 30 s: {} requests in flight {urls:?}, page {last}",
-                        self.inflight.len()
-                    ),
-                );
-                let _ = self.try_action(kmsg, "savefull failed");
-                return None;
+                return Err(format!(
+                    "did not settle in 30 s: {} requests in flight {urls:?}, page {last}",
+                    self.inflight.len()
+                ));
             }
             let wake = Instant::now() + SETTLE_WINDOW;
             while let Some(left) = wake
@@ -600,7 +596,8 @@ impl Browser {
                 .filter(|d| !d.is_zero())
             {
                 if let Ok(line) = self.console.recv_timeout(left) {
-                    self.console_line(kmsg, &line)?;
+                    self.console_line(kmsg, &line)
+                        .ok_or_else(|| "settle console handler failed".to_string())?;
                 }
             }
         }
@@ -752,57 +749,98 @@ impl Browser {
     }
 
     fn action(&mut self, kmsg: &mut File, line: &str) -> bool {
-        self.try_action(kmsg, line).is_some()
+        match self.try_action(kmsg, line) {
+            Ok(()) => true,
+            Err(e) => {
+                if !e.is_empty() {
+                    log(kmsg, &format!("error {e}"));
+                }
+                let verb = line.split_once(' ').map_or(line, |(v, _)| v);
+                if !matches!(verb, "save" | "savefull" | "shot") {
+                    let _ = self.try_action(kmsg, "savefull failed");
+                }
+                false
+            }
+        }
     }
 
-    fn try_action(&mut self, kmsg: &mut File, line: &str) -> Option<()> {
+    fn try_action(&mut self, kmsg: &mut File, line: &str) -> Result<(), String> {
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         let session = self.session.clone();
         match verb {
             "navigate" => {
-                self.call(
-                    Some(&session),
-                    "Page.navigate",
-                    &format!("{{\"url\":\"{}\"}}", json_esc(rest)),
-                )?;
+                let r = self
+                    .call(
+                        Some(&session),
+                        "Page.navigate",
+                        &format!("{{\"url\":\"{}\"}}", json_esc(rest)),
+                    )
+                    .ok_or_else(|| format!("navigate {rest}: Page.navigate failed"))?;
+                if let Some(err) = navigate_error(&r) {
+                    return Err(format!("navigate {rest}: {err}"));
+                }
                 self.wait_event("Page.loadEventFired")
+                    .ok_or_else(|| format!("navigate {rest}: timed out waiting for load"))
             }
             "advance" => {
-                let until = Instant::now() + Duration::from_millis(rest.parse().ok()?);
+                let ms: u64 = rest
+                    .parse()
+                    .map_err(|_| format!("advance: invalid duration {rest:?}"))?;
+                let until = Instant::now() + Duration::from_millis(ms);
                 loop {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Some(());
+                        return Ok(());
                     }
                     let Ok(line) = self.console.recv_timeout(left) else {
                         continue;
                     };
-                    self.console_line(kmsg, &line)?;
+                    self.console_line(kmsg, &line)
+                        .ok_or_else(|| "advance: console handler failed".to_string())?;
                 }
             }
             "activate" => {
-                let (times, rest) = rest.split_once(' ')?;
-                let (kind, target) = rest.split_once(' ')?;
-                let (x, y) = self.locate(kmsg, kind, target)?;
-                for _ in 0..times.parse::<u32>().ok()? {
-                    self.click(x, y)?;
+                let (times, rest) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("activate: missing target in {rest:?}"))?;
+                let (kind, target) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("activate: missing target kind in {rest:?}"))?;
+                let times: u32 = times
+                    .parse()
+                    .map_err(|_| format!("activate: invalid times {times:?}"))?;
+                let (x, y) = self
+                    .locate(kmsg, kind, target)
+                    .ok_or_else(|| format!("activate: locate {kind} {target} failed"))?;
+                for _ in 0..times {
+                    self.click(x, y)
+                        .ok_or_else(|| format!("activate: click failed for {kind} {target}"))?;
                 }
-                Some(())
+                Ok(())
             }
             "type" => {
-                let (kind, rest) = rest.split_once(' ')?;
+                let (kind, rest) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("type: missing target in {rest:?}"))?;
                 let (target, text) = if kind == "verify" {
-                    rest.split_once(' ')?
+                    rest.split_once(' ')
+                        .ok_or_else(|| format!("type: missing text in {rest:?}"))?
                 } else {
-                    let (role, more) = rest.split_once(' ')?;
-                    let (name, text) = more.split_once('\t')?;
+                    let (role, more) = rest
+                        .split_once(' ')
+                        .ok_or_else(|| format!("type: missing role name in {rest:?}"))?;
+                    let (name, text) = more
+                        .split_once('\t')
+                        .ok_or_else(|| format!("type: missing text tab in {more:?}"))?;
                     return self.type_into(kmsg, "role", &format!("{role} {name}"), text);
                 };
                 self.type_into(kmsg, kind, target, text)
             }
             "cookie" => {
                 let mut p = rest.splitn(3, ' ');
-                let (name, value, url) = (p.next()?, p.next()?, p.next()?);
+                let (Some(name), Some(value), Some(url)) = (p.next(), p.next(), p.next()) else {
+                    return Err(format!("cookie: invalid arguments {rest:?}"));
+                };
                 let params = format!(
                     "{{\"name\":\"{}\",\"value\":\"{}\",\"url\":\"{}\",\"secure\":{},\"path\":\"/\"}}",
                     json_esc(name),
@@ -810,17 +848,31 @@ impl Browser {
                     json_esc(url),
                     name.starts_with("__Secure-")
                 );
-                let r = self.call(Some(&session), "Network.setCookie", &params)?;
-                r.contains("\"success\":true").then_some(())
+                let r = self
+                    .call(Some(&session), "Network.setCookie", &params)
+                    .ok_or_else(|| format!("cookie: Network.setCookie failed for {name}"))?;
+                if r.contains("\"success\":true") {
+                    Ok(())
+                } else {
+                    Err(format!("cookie: browser rejected cookie {name}"))
+                }
             }
-            "eval" => self.eval(&format!("String({rest})")).map(|_| ()),
+            "eval" => self
+                .eval(&format!("String({rest})"))
+                .map(|_| ())
+                .ok_or_else(|| format!("eval failed: {rest}")),
             "tap" => {
-                let (times, target) = rest.split_once(' ')?;
-                let times = times.parse::<u32>().ok()?;
+                let (times, target) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("tap: missing target in {rest:?}"))?;
+                let times = times
+                    .parse::<u32>()
+                    .map_err(|_| format!("tap: invalid times {times:?}"))?;
                 match self.point(kmsg, target)? {
                     Some((x, y)) => {
                         for _ in 0..times {
-                            self.click(x, y)?;
+                            self.click(x, y)
+                                .ok_or_else(|| format!("tap: click failed for {target}"))?;
                         }
                     }
                     None => {
@@ -829,25 +881,37 @@ impl Browser {
                         }
                     }
                 }
-                Some(())
+                Ok(())
             }
             "fill" => {
                 let (target, text) = rest.split_once('\t').unwrap_or((rest, ""));
                 if text.contains('\n') {
-                    return None;
+                    return Err(format!(
+                        "fill: text contains newline (unsupported) for {target}"
+                    ));
                 }
                 if target.contains("\"popup\"") {
-                    let v = self.eval_str(
-                        &format!("__glimpse.setValue({target}, \"{}\")", json_esc(text)),
-                        false,
-                    )?;
-                    return (v == "ok").then_some(());
+                    let v = self
+                        .eval_str(
+                            &format!("__glimpse.setValue({target}, \"{}\")", json_esc(text)),
+                            false,
+                        )
+                        .ok_or_else(|| format!("fill: setValue eval failed for {target}"))?;
+                    if v != "ok" {
+                        return Err(format!("fill: {v}"));
+                    }
+                    return Ok(());
                 }
-                let (x, y) = self.point(kmsg, target)??;
-                self.click(x, y)?;
-                self.key_command("selectAll")?;
+                let (x, y) = self
+                    .point(kmsg, target)?
+                    .ok_or_else(|| format!("fill: unexpected popup click for {target}"))?;
+                self.click(x, y)
+                    .ok_or_else(|| format!("fill: click failed for {target}"))?;
+                self.key_command("selectAll")
+                    .ok_or_else(|| format!("fill: selectAll failed for {target}"))?;
                 if text.is_empty() {
                     self.key_command("deleteBackward")
+                        .ok_or_else(|| format!("fill: deleteBackward failed for {target}"))
                 } else {
                     self.call(
                         Some(&session),
@@ -855,31 +919,51 @@ impl Browser {
                         &format!("{{\"text\":\"{}\"}}", json_esc(text)),
                     )
                     .map(|_| ())
+                    .ok_or_else(|| format!("fill: insertText failed for {target}"))
                 }
             }
             "upload" => {
-                let (target, file) = rest.split_once('\t')?;
-                let v = self.eval_str(&format!("__glimpse.upload({target}, {file})"), false)?;
-                if v != "ok" {
-                    log(kmsg, &format!("error {v}"));
-                }
-                (v == "ok").then_some(())
+                let (target, file) = rest
+                    .split_once('\t')
+                    .ok_or_else(|| format!("upload: missing file spec in {rest:?}"))?;
+                let v = self
+                    .eval_str(&format!("__glimpse.upload({target}, {file})"), false)
+                    .ok_or_else(|| format!("upload: eval failed for {target}"))?;
+                if v == "ok" { Ok(()) } else { Err(v) }
             }
-            "check" => self.check(kmsg, rest, None),
+            "check" => self.check(rest, None),
             "checkhttp" => {
                 let mut parts = rest.splitn(3, '\t');
-                let (url, header, check) = (parts.next()?, parts.next()?, parts.next()?);
-                self.check(kmsg, check, Some((url, header)))
+                let (Some(url), Some(header), Some(check)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!("checkhttp: invalid arguments {rest:?}"));
+                };
+                self.check(check, Some((url, header)))
             }
             "expect" => {
-                let (ms, check) = rest.split_once(' ')?;
-                self.expect(kmsg, ms.parse().ok()?, check, None)
+                let (ms, check) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("expect: missing check in {rest:?}"))?;
+                let ms = ms
+                    .parse()
+                    .map_err(|_| format!("expect: invalid timeout {ms:?}"))?;
+                self.expect(kmsg, ms, check, None)
             }
             "expecthttp" => {
-                let (ms, rest) = rest.split_once(' ')?;
+                let (ms, rest) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("expecthttp: missing args in {rest:?}"))?;
                 let mut parts = rest.splitn(3, '\t');
-                let (url, header, check) = (parts.next()?, parts.next()?, parts.next()?);
-                self.expect(kmsg, ms.parse().ok()?, check, Some((url, header)))
+                let (Some(url), Some(header), Some(check)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!("expecthttp: invalid arguments {rest:?}"));
+                };
+                let ms = ms
+                    .parse()
+                    .map_err(|_| format!("expecthttp: invalid timeout {ms:?}"))?;
+                self.expect(kmsg, ms, check, Some((url, header)))
             }
             "settle" => self.settle(kmsg),
             "offsite" => {
@@ -889,16 +973,33 @@ impl Browser {
                 for url in &self.offsite {
                     log(kmsg, &format!("error request left the machine: {url}"));
                 }
-                self.offsite.is_empty().then_some(())
+                if self.offsite.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{} request(s) left the machine",
+                        self.offsite.len()
+                    ))
+                }
             }
             "mark" => self
                 .eval_str("String(window.__glimpseMark = true)", false)
-                .map(|_| ()),
+                .map(|_| ())
+                .ok_or_else(|| "mark: eval failed".to_string()),
             "popup" => {
-                (self.eval_str(&format!("__glimpse.popup(\"{}\")", json_esc(rest)), true)? == "ok")
-                    .then_some(())
+                let v = self
+                    .eval_str(&format!("__glimpse.popup(\"{}\")", json_esc(rest)), true)
+                    .ok_or_else(|| format!("popup {rest}: eval failed"))?;
+                if v == "ok" {
+                    Ok(())
+                } else {
+                    Err(format!("popup {rest}: {v}"))
+                }
             }
-            "closepopup" => self.eval_str("__glimpse.closePopup()", false).map(|_| ()),
+            "closepopup" => self
+                .eval_str("__glimpse.closePopup()", false)
+                .map(|_| ())
+                .ok_or_else(|| "closepopup: eval failed".to_string()),
             "media" => {
                 let features: Vec<String> = rest
                     .split_whitespace()
@@ -914,13 +1015,20 @@ impl Browser {
                 let params = format!("{{\"features\":[{}]}}", features.join(","));
                 self.call(Some(&session), "Emulation.setEmulatedMedia", &params)
                     .map(|_| ())
+                    .ok_or_else(|| "media: Emulation.setEmulatedMedia failed".to_string())
             }
             "viewport" => {
-                let (w, h) = rest.split_once(' ')?;
+                let (w, h) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("viewport: missing dimensions in {rest:?}"))?;
+                let w = w
+                    .parse::<u32>()
+                    .map_err(|_| format!("viewport: invalid width {w:?}"))?;
+                let h = h
+                    .parse::<u32>()
+                    .map_err(|_| format!("viewport: invalid height {h:?}"))?;
                 let params = format!(
-                    "{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false}}",
-                    w.parse::<u32>().ok()?,
-                    h.parse::<u32>().ok()?
+                    "{{\"width\":{w},\"height\":{h},\"deviceScaleFactor\":1,\"mobile\":false}}"
                 );
                 self.call(
                     Some(&session),
@@ -928,90 +1036,125 @@ impl Browser {
                     &params,
                 )
                 .map(|_| ())
+                .ok_or_else(|| "viewport: Emulation.setDeviceMetricsOverride failed".to_string())
             }
             "netwatch" => {
                 let session = self.session.clone();
-                self.call(Some(&session), "Network.enable", "{}")?;
+                self.call(Some(&session), "Network.enable", "{}")
+                    .ok_or_else(|| "netwatch: Network.enable failed".to_string())?;
                 self.inflight.clear();
-                Some(())
+                Ok(())
             }
             "idle" => {
-                let (quiet, rest) = rest.split_once(' ')?;
-                let (ms, expr) = rest.split_once(' ')?;
-                let quiet = Duration::from_millis(quiet.parse().ok()?);
-                let until = Instant::now() + Duration::from_millis(ms.parse().ok()?);
+                let (quiet, rest) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("idle: missing args in {rest:?}"))?;
+                let (ms, expr) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("idle: missing expr in {rest:?}"))?;
+                let quiet = Duration::from_millis(
+                    quiet
+                        .parse()
+                        .map_err(|_| format!("idle: invalid quiet ms {quiet:?}"))?,
+                );
+                let until = Instant::now()
+                    + Duration::from_millis(
+                        ms.parse()
+                            .map_err(|_| format!("idle: invalid timeout {ms:?}"))?,
+                    );
                 loop {
                     while let Ok(m) = self.cdp_in.try_recv() {
                         self.on_event(&m);
                     }
-                    let ok = self.eval(&format!("String(Boolean({expr}))"))? == "true";
+                    let ok = self
+                        .eval(&format!("String(Boolean({expr}))"))
+                        .ok_or_else(|| format!("idle: eval failed for {expr}"))?
+                        == "true";
                     if ok && self.inflight.is_empty() && self.net_active.elapsed() >= quiet {
-                        return Some(());
+                        return Ok(());
                     }
                     if Instant::now() >= until {
-                        log(
-                            kmsg,
-                            &format!(
-                                "error idle timed out: {} in flight, {expr}",
-                                self.inflight.len()
-                            ),
-                        );
-                        return None;
+                        return Err(format!(
+                            "idle timed out: {} in flight, {expr}",
+                            self.inflight.len()
+                        ));
                     }
                     if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
-                        self.console_line(kmsg, &line)?;
+                        self.console_line(kmsg, &line)
+                            .ok_or_else(|| "idle: console handler failed".to_string())?;
                     }
                 }
             }
             "until" => {
-                let (ms, expr) = rest.split_once(' ')?;
-                let until = Instant::now() + Duration::from_millis(ms.parse().ok()?);
+                let (ms, expr) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| format!("until: missing expr in {rest:?}"))?;
+                let until = Instant::now()
+                    + Duration::from_millis(
+                        ms.parse()
+                            .map_err(|_| format!("until: invalid timeout {ms:?}"))?,
+                    );
                 loop {
-                    if self.eval(&format!("String(Boolean({expr}))"))? == "true" {
-                        return Some(());
+                    if self
+                        .eval(&format!("String(Boolean({expr}))"))
+                        .ok_or_else(|| format!("until: eval failed for {expr}"))?
+                        == "true"
+                    {
+                        return Ok(());
                     }
                     if Instant::now() >= until {
-                        log(kmsg, &format!("error until timed out: {expr}"));
-                        return None;
+                        return Err(format!("until timed out: {expr}"));
                     }
                     if let Ok(line) = self.console.recv_timeout(Duration::from_millis(20)) {
-                        self.console_line(kmsg, &line)?;
+                        self.console_line(kmsg, &line)
+                            .ok_or_else(|| "until: console handler failed".to_string())?;
                     }
                 }
             }
             "save" | "savefull" => {
                 let params = if verb == "savefull" {
-                    let size = self.eval("JSON.stringify([document.documentElement.scrollWidth, document.documentElement.scrollHeight])")?;
+                    let size = self
+                        .eval("JSON.stringify([document.documentElement.scrollWidth, document.documentElement.scrollHeight])")
+                        .ok_or_else(|| "savefull: failed to measure page size".to_string())?;
                     let (w, h) = size
                         .trim_matches(|c| c == '[' || c == ']')
-                        .split_once(',')?;
+                        .split_once(',')
+                        .ok_or_else(|| format!("savefull: invalid page size {size:?}"))?;
                     format!(
                         "{{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{{\"x\":0,\"y\":0,\"width\":{w},\"height\":{h},\"scale\":1}}}}"
                     )
                 } else {
                     "{\"format\":\"png\"}".to_string()
                 };
-                let png = self.call(Some(&session), "Page.captureScreenshot", &params)?;
-                let data = field(&png, "data")?;
+                let png = self
+                    .call(Some(&session), "Page.captureScreenshot", &params)
+                    .ok_or_else(|| format!("{verb}: Page.captureScreenshot failed"))?;
+                let data = field(&png, "data")
+                    .ok_or_else(|| format!("{verb}: missing screenshot data"))?;
                 log(
                     kmsg,
                     &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())),
                 );
-                send_blob(&base64(data)?);
-                Some(())
+                let bytes = base64(data)
+                    .ok_or_else(|| format!("{verb}: invalid base64 screenshot data"))?;
+                send_blob(&bytes);
+                Ok(())
             }
             "shot" => {
-                let png = self.call(
-                    Some(&session),
-                    "Page.captureScreenshot",
-                    "{\"format\":\"png\"}",
-                )?;
-                let data = field(&png, "data")?;
+                let png = self
+                    .call(
+                        Some(&session),
+                        "Page.captureScreenshot",
+                        "{\"format\":\"png\"}",
+                    )
+                    .ok_or_else(|| "shot: Page.captureScreenshot failed".to_string())?;
+                let data = field(&png, "data")
+                    .ok_or_else(|| "shot: missing screenshot data".to_string())?;
                 log(
                     kmsg,
                     &format!("obs frame:{rest} {:016x}", fnv1a(data.as_bytes())),
                 );
-                Some(())
+                Ok(())
             }
             "call" => {
                 let (f, arg) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1019,19 +1162,28 @@ impl Browser {
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .collect();
-                self.eval(&format!("String(window['{f}']('{}'))", js_esc(arg)))?;
-                Some(())
+                self.eval(&format!("String(window['{f}']('{}'))", js_esc(arg)))
+                    .ok_or_else(|| format!("call: eval failed for {f}"))?;
+                Ok(())
             }
             "observe" => {
                 let (what, target) = rest.split_once(' ').unwrap_or((rest, ""));
                 let value = match what {
-                    "text" => self.eval("(() => { let h = 2166136261; for (const c of document.body.innerText) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")?,
-                    "dom" => self.eval("(() => { let h = 2166136261; for (const c of document.body.innerHTML) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")?,
+                    "text" => self
+                        .eval("(() => { let h = 2166136261; for (const c of document.body.innerText) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")
+                        .ok_or_else(|| "observe text: eval failed".to_string())?,
+                    "dom" => self
+                        .eval("(() => { let h = 2166136261; for (const c of document.body.innerHTML) { h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0; } return h.toString(16); })()")
+                        .ok_or_else(|| "observe dom: eval failed".to_string())?,
                     "textof" => {
-                        let id: String = target.chars().filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c)).collect();
-                        self.eval(&format!("(() => {{ const e = document.querySelector('[data-verify=\"{id}\"]'); return e ? e.innerText : '<missing>'; }})()"))?
+                        let id: String = target
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c))
+                            .collect();
+                        self.eval(&format!("(() => {{ const e = document.querySelector('[data-verify=\"{id}\"]'); return e ? e.innerText : '<missing>'; }})()"))
+                            .ok_or_else(|| format!("observe textof {target}: eval failed"))?
                     }
-                    _ => return None,
+                    _ => return Err(format!("observe: unknown kind {what:?}")),
                 };
                 let key = if what == "textof" {
                     format!("textof:{target}")
@@ -1039,22 +1191,32 @@ impl Browser {
                     what.to_string()
                 };
                 log(kmsg, &format!("obs {key} {value}"));
-                Some(())
+                Ok(())
             }
-            _ => None,
+            _ => Err(format!("unknown action: {verb}")),
         }
     }
 
-    fn type_into(&mut self, kmsg: &mut File, kind: &str, target: &str, text: &str) -> Option<()> {
-        let (x, y) = self.locate(kmsg, kind, target)?;
-        self.click(x, y)?;
+    fn type_into(
+        &mut self,
+        kmsg: &mut File,
+        kind: &str,
+        target: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let (x, y) = self
+            .locate(kmsg, kind, target)
+            .ok_or_else(|| format!("type: locate {kind} {target} failed"))?;
+        self.click(x, y)
+            .ok_or_else(|| format!("type: click failed for {kind} {target}"))?;
         let session = self.session.clone();
         self.call(
             Some(&session),
             "Input.insertText",
             &format!("{{\"text\":\"{}\"}}", json_esc(text)),
-        )?;
-        Some(())
+        )
+        .ok_or_else(|| format!("type: insertText failed for {kind} {target}"))?;
+        Ok(())
     }
 
     fn run(&mut self, kmsg: &mut File, mutant: &str) -> Option<()> {
@@ -1724,5 +1886,203 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert!(a.contains("window.__glimpse"));
         assert!(!a.contains('\n'));
+    }
+
+    #[test]
+    fn navigate_error_extracts_cdp_error_text() {
+        let err = r#"{"id":1,"result":{"frameId":"F1","loaderId":"L1","errorText":"net::ERR_CONNECTION_REFUSED"}}"#;
+        let ok = r#"{"id":1,"result":{"frameId":"F1","loaderId":"L1"}}"#;
+        assert_eq!(
+            navigate_error(err).as_deref(),
+            Some("net::ERR_CONNECTION_REFUSED")
+        );
+        assert_eq!(navigate_error(ok), None);
+    }
+
+    fn mock_browser(
+        cdp_responses: Vec<String>,
+    ) -> (Browser, File, std::thread::JoinHandle<Vec<String>>) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (cdp_tx, cdp_in) = mpsc::channel();
+        let (req_r, req_w) = os_pipe();
+        let mut reader = unsafe { File::from_raw_fd(req_r) };
+        let cdp_out = unsafe { File::from_raw_fd(req_w) };
+        let responder = std::thread::spawn(move || {
+            let mut responses = cdp_responses.into_iter();
+            let mut sent = Vec::new();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                drain_cdp_messages(&mut buf, |msg| {
+                    sent.push(msg);
+                    if let Some(resp) = responses.next() {
+                        let _ = cdp_tx.send(resp);
+                    } else {
+                        return false;
+                    }
+                    true
+                });
+                if responses.len() == 0 {
+                    break;
+                }
+            }
+            drop(cdp_tx);
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                drain_cdp_messages(&mut buf, |msg| {
+                    sent.push(msg);
+                    true
+                });
+            }
+            sent
+        });
+        let (_console_tx, console) = mpsc::channel();
+        let dir = std::env::temp_dir();
+        let id = format!(
+            "glimpse-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let kmsg_path = dir.join(format!("{id}.kmsg"));
+        let kmsg = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&kmsg_path)
+            .unwrap();
+        let _ = std::fs::remove_file(&kmsg_path);
+        let browser = Browser {
+            child: Command::new("true").spawn().unwrap(),
+            console,
+            cdp_out,
+            cdp_in,
+            next_id: 1,
+            session: "S1".to_string(),
+            dom_ax_enabled: false,
+            page_js_ready: true,
+            inflight: Default::default(),
+            net_active: Instant::now(),
+            offsite: Vec::new(),
+        };
+        (browser, kmsg, responder)
+    }
+
+    fn read_file(f: &mut File) -> String {
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn navigate_fails_immediately_on_error_text_and_triggers_savefull() {
+        let (mut b, mut kmsg, responder) = mock_browser(vec![
+            r#"{"id":1,"result":{"frameId":"F1","errorText":"net::ERR_CONNECTION_REFUSED"}}"#
+                .to_string(),
+        ]);
+        let t0 = Instant::now();
+        assert!(!b.action(&mut kmsg, "navigate http://127.0.0.1:1"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop(b);
+        let logs = read_file(&mut kmsg);
+        assert!(
+            logs.contains("error navigate http://127.0.0.1:1: net::ERR_CONNECTION_REFUSED"),
+            "unexpected logs: {logs}"
+        );
+        let sent = responder.join().unwrap().join("\n");
+        assert_eq!(
+            sent.matches("scrollWidth").count(),
+            1,
+            "expected one savefull failed attempt, got: {sent}"
+        );
+    }
+
+    #[test]
+    fn fill_logs_cause_and_triggers_savefull_on_newline() {
+        let (mut b, mut kmsg, responder) = mock_browser(vec![]);
+        assert!(!b.action(&mut kmsg, "fill {\"label\":\"Notes\"}\tline1\nline2"));
+        drop(b);
+        let logs = read_file(&mut kmsg);
+        assert!(
+            logs.contains("error fill: text contains newline"),
+            "unexpected logs: {logs}"
+        );
+        let sent = responder.join().unwrap().join("\n");
+        assert_eq!(
+            sent.matches("scrollWidth").count(),
+            1,
+            "expected one savefull failed attempt, got: {sent}"
+        );
+    }
+
+    #[test]
+    fn fill_logs_cause_and_triggers_savefull_on_popup_error() {
+        let (mut b, mut kmsg, responder) = mock_browser(vec![
+            r#"{"id":1,"result":{"result":{"type":"string","value":"missing {\"label\":\"Card\",\"window\":\"popup\"}"}}}"#.to_string(),
+        ]);
+        assert!(!b.action(
+            &mut kmsg,
+            "fill {\"label\":\"Card\",\"window\":\"popup\"}\t4242"
+        ));
+        drop(b);
+        let logs = read_file(&mut kmsg);
+        assert!(
+            logs.contains("error fill: missing {\"label\":\"Card\",\"window\":\"popup\"}"),
+            "unexpected logs: {logs}"
+        );
+        let sent = responder.join().unwrap().join("\n");
+        assert_eq!(
+            sent.matches("scrollWidth").count(),
+            1,
+            "expected one savefull failed attempt, got: {sent}"
+        );
+    }
+
+    #[test]
+    fn check_failure_triggers_savefull_only_once() {
+        let (mut b, mut kmsg, responder) = mock_browser(vec![
+            r#"{"id":1,"result":{"result":{"type":"string","value":"1 match, none visible"}}}"#
+                .to_string(),
+            r#"{"id":2,"result":{"result":{"type":"string","value":"0 http://127.0.0.1 complete loaded 0 idle"}}}"#
+                .to_string(),
+        ]);
+        assert!(!b.action(
+            &mut kmsg,
+            "check {\"expect\":\"visible\",\"target\":{\"role\":\"button\",\"name\":\"Hidden\"}}"
+        ));
+        drop(b);
+        let logs = read_file(&mut kmsg);
+        assert!(
+            logs.contains("error check failed:") && logs.contains("1 match, none visible"),
+            "unexpected logs: {logs}"
+        );
+        let sent = responder.join().unwrap().join("\n");
+        assert_eq!(
+            sent.matches("scrollWidth").count(),
+            1,
+            "expected exactly one savefull failed attempt, got: {sent}"
+        );
+    }
+
+    #[test]
+    fn savefull_failure_does_not_recurse() {
+        let (mut b, mut kmsg, responder) = mock_browser(vec![]);
+        assert!(!b.action(&mut kmsg, "savefull failed"));
+        drop(b);
+        let sent = responder.join().unwrap().join("\n");
+        assert_eq!(
+            sent.matches("scrollWidth").count(),
+            1,
+            "savefull failure must not trigger another savefull: {sent}"
+        );
     }
 }

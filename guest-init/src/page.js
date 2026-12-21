@@ -58,7 +58,7 @@
       let list;
       if (t.role) {
         const sel = ROLES[t.role] || `[role=${t.role}]`;
-        list = [...r.querySelectorAll(sel)].filter(visible);
+        list = [...r.querySelectorAll(sel)];
         if (t.name !== undefined) list = list.filter((e) => nameOf(e) === t.name);
         if (t.name_prefix !== undefined) list = list.filter((e) => nameOf(e).startsWith(t.name_prefix));
         if (t.name_has !== undefined) list = list.filter((e) => nameOf(e).includes(t.name_has));
@@ -170,7 +170,7 @@
         return list.some(visible) ? "ok" : list.length ? `${list.length} match, none visible` : "no match";
       }
       case "count": {
-        const n = find(t).length;
+        const n = find(t).filter(visible).length;
         return n === c.is ? "ok" : `count is ${n}`;
       }
       case "text": {
@@ -198,7 +198,7 @@
         return !e.disabled && e.getAttribute("aria-disabled") !== "true" ? "ok" : "disabled";
       }
       case "list": {
-        const vals = find(t).map((e) => e.getAttribute(c.attr));
+        const vals = find(t).filter(visible).map((e) => e.getAttribute(c.attr));
         if (c.is !== undefined) return same(vals, c.is) ? "ok" : `list is ${JSON.stringify(vals)}`;
         return vals[0] === c.first ? "ok" : `list is ${JSON.stringify(vals.slice(0, 5))}`;
       }
