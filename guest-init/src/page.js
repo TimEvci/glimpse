@@ -240,7 +240,7 @@
         return "unknown check " + c.expect;
     }
   }
-  const QUIET_MS = 50;
+  const QUIET_MS = 80;
   let mutations = 0;
   let lastMutation = -Infinity;
   let popupUrl = "";
@@ -248,6 +248,7 @@
   async function quiet() {
     if (!observing) {
       observing = true;
+      lastMutation = performance.now();
       new MutationObserver((list) => {
         mutations += list.length;
         lastMutation = performance.now();
