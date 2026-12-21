@@ -1160,6 +1160,7 @@ impl Browser {
                     }
                     FRAME_RESET => {
                         self.reset_cdp_client(&mut sessions);
+                        send_host_frame(dev, &[FRAME_RESET]);
                     }
                     _ => {}
                 }

@@ -92,9 +92,11 @@ def ws_recv(sock, buf):
     return opcode, payload
 
 
-def cdp_call(sock, buf, req_id, method, params=None):
-    msg = json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8")
-    ws_send(sock, 0x1, msg)
+def cdp_call(sock, buf, req_id, method, params=None, session_id=None, events=None):
+    body = {"id": req_id, "method": method, "params": params or {}}
+    if session_id is not None:
+        body["sessionId"] = session_id
+    ws_send(sock, 0x1, json.dumps(body).encode("utf-8"))
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         opcode, payload = ws_recv(sock, buf)
@@ -108,41 +110,121 @@ def cdp_call(sock, buf, req_id, method, params=None):
             if "error" in data:
                 raise RuntimeError(f"CDP {method} error: {data['error']}")
             return data["result"]
+        if events is not None:
+            events.append(data)
     raise RuntimeError(f"timed out waiting for CDP {method}")
+
+
+def collect_events(sock, buf, duration_s, events):
+    deadline = time.monotonic() + duration_s
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        sock.settimeout(min(0.1, rem))
+        try:
+            opcode, payload = ws_recv(sock, buf)
+        except socket.timeout:
+            continue
+        if opcode == 0x9:
+            ws_send(sock, 0xA, payload)
+        elif opcode == 0x1:
+            events.append(json.loads(payload.decode("utf-8")))
+        elif opcode == 0x8:
+            break
+    sock.settimeout(15.0)
+
+
+def check_connect_over_cdp(base):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    app_dir = os.path.join(repo_root, "worlds", "quayside", "app")
+    if not os.path.isdir(os.path.join(app_dir, "node_modules", "@playwright", "test")):
+        return
+    script = (
+        'import { chromium } from "@playwright/test";'
+        "const b = await chromium.connectOverCDP(process.env.GLIMPSE_CDP_URL);"
+        'const v = b.version(); if (!v) throw new Error("empty browser version");'
+        "await b.close();"
+        'console.log("cdp_check: connectOverCDP ok, version=" + v);'
+    )
+    env = dict(os.environ)
+    env["GLIMPSE_CDP_URL"] = base
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=app_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"connectOverCDP failed:\n{r.stdout}{r.stderr}")
+    for line in r.stdout.splitlines():
+        if line.strip():
+            print(line)
 
 
 def run_client():
     base = os.environ["GLIMPSE_CDP_URL"].rstrip("/")
-    with urllib.request.urlopen(f"{base}/json/version", timeout=10) as resp:
+    with urllib.request.urlopen(f"{base}/json/version/", timeout=10) as resp:
         info = json.loads(resp.read().decode("utf-8"))
+    for p in ("/json/", "/json/list/"):
+        with urllib.request.urlopen(f"{base}{p}", timeout=10) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"unexpected status {resp.status} for {p}")
     ws_url = info["webSocketDebuggerUrl"]
 
     products = []
+    conn1_sid = None
+    conn2_events = []
     for attempt in (1, 2):
         sock, buf = ws_connect(ws_url)
         try:
-            ver = cdp_call(sock, buf, attempt * 10 + 1, "Browser.getVersion")
+            events = conn2_events if attempt == 2 else None
+            ver = cdp_call(sock, buf, attempt * 10 + 1, "Browser.getVersion", events=events)
             product = ver.get("product", "")
             if "Chrome" not in product:
                 raise RuntimeError(f"unexpected Browser.getVersion product: {product!r}")
             products.append(product)
-            targets = cdp_call(sock, buf, attempt * 10 + 2, "Target.getTargets")
+            targets = cdp_call(sock, buf, attempt * 10 + 2, "Target.getTargets", events=events)
             pages = [t for t in targets.get("targetInfos", []) if t.get("type") == "page"]
             if attempt == 1 and pages:
-                cdp_call(
+                att = cdp_call(
                     sock,
                     buf,
                     attempt * 10 + 3,
                     "Target.attachToTarget",
                     {"targetId": pages[0]["targetId"], "flatten": True},
                 )
+                conn1_sid = att.get("sessionId")
+                if conn1_sid:
+                    cdp_call(sock, buf, attempt * 10 + 4, "Runtime.enable", session_id=conn1_sid)
+                    cdp_call(
+                        sock,
+                        buf,
+                        attempt * 10 + 5,
+                        "Runtime.evaluate",
+                        {
+                            "expression": 'for (let i = 1; i <= 12; i++) setTimeout(() => console.log("cdp-check-" + i), i * 80);'
+                        },
+                        session_id=conn1_sid,
+                    )
                 time.sleep(0.2)
+            elif attempt == 2:
+                collect_events(sock, buf, 0.5, conn2_events)
             ws_send(sock, 0x8, b"")
         finally:
             sock.close()
 
     if products[0] != products[1]:
         raise RuntimeError(f"product mismatch across reconnects: {products!r}")
+    if conn1_sid:
+        leaked = [e for e in conn2_events if e.get("sessionId") == conn1_sid]
+        if leaked:
+            raise RuntimeError(
+                f"received {len(leaked)} event(s) for connection 1 session {conn1_sid}: {leaked[0]}"
+            )
+    check_connect_over_cdp(base)
     print(f"cdp_check: 2 connections ok, product={products[0]}")
 
 

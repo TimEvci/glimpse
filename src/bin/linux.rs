@@ -413,12 +413,33 @@ struct Vm<B: Backend> {
 struct CdpState {
     bridge: std::sync::Arc<cdp::Bridge>,
     tx_len: usize,
+    guest_ready: bool,
 }
 
-#[cold]
-#[inline(never)]
-fn dev_read_cdp(cdp: Option<&CdpState>) -> u64 {
-    cdp.map_or(cdp::CDP_EOF, |c| c.bridge.peek_host_len())
+trait CdpHook {
+    const ACTIVE: bool;
+    fn as_ref(&self) -> Option<&CdpState> {
+        None
+    }
+    fn as_mut(&mut self) -> Option<&mut CdpState> {
+        None
+    }
+}
+
+struct NoCdp;
+
+impl CdpHook for NoCdp {
+    const ACTIVE: bool = false;
+}
+
+impl CdpHook for &mut CdpState {
+    const ACTIVE: bool = true;
+    fn as_ref(&self) -> Option<&CdpState> {
+        Some(self)
+    }
+    fn as_mut(&mut self) -> Option<&mut CdpState> {
+        Some(self)
+    }
 }
 
 impl<B: Backend> Vm<B> {
@@ -483,7 +504,11 @@ impl<B: Backend> Vm<B> {
 
     #[cold]
     #[inline(never)]
-    fn idle_cdp_step(&mut self, cdp: &CdpState) {
+    fn idle_cdp(&mut self, cdp: &CdpState) -> Result<(), String> {
+        self.stats.wfi += 1;
+        if self.gic.irq_line() {
+            return Ok(());
+        }
         if cdp.bridge.is_timed_out() {
             cdp.bridge.shutdown();
         }
@@ -491,6 +516,12 @@ impl<B: Backend> Vm<B> {
         let armed = ctl & 0b11 == 0b01;
         let deadline = self.sys_reg(SYS_REG_CNTV_CVAL_EL0);
         let now = self.guest_now();
+        if !cdp.guest_ready && armed && deadline > now && deadline - now > self.freq * 3600 {
+            return Err(
+                "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
+                    .into(),
+            );
+        }
         match cdp.bridge.idle_action(self.clock == Clock::Jump) {
             cdp::IdleAction::Park => {
                 cdp.bridge.wait_while_parked(Duration::from_millis(50));
@@ -504,6 +535,11 @@ impl<B: Backend> Vm<B> {
                         self.stats.jumps += 1;
                         self.stats.skipped_ticks += deadline - now;
                         self.set_guest_now(deadline);
+                    } else {
+                        let d = Duration::from_nanos(
+                            ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
+                        );
+                        std::thread::sleep(d);
                     }
                 }
             }
@@ -526,15 +562,12 @@ impl<B: Backend> Vm<B> {
                 }
             }
         }
+        Ok(())
     }
 
-    fn idle<const CDP_MODE: bool>(&mut self, cdp: Option<&CdpState>) {
+    fn idle(&mut self) {
         self.stats.wfi += 1;
         if self.gic.irq_line() {
-            return;
-        }
-        if CDP_MODE && let Some(cdp) = cdp {
-            self.idle_cdp_step(cdp);
             return;
         }
         let ctl = self.sys_reg(SYS_REG_CNTV_CTL_EL0);
@@ -551,10 +584,9 @@ impl<B: Backend> Vm<B> {
                 self.set_guest_now(deadline);
             }
             Clock::Real => {
-                let d = Duration::from_nanos(
+                std::thread::sleep(Duration::from_nanos(
                     ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
-                );
-                std::thread::sleep(d);
+                ));
             }
         }
     }
@@ -591,7 +623,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
-    fn dev_read<const CDP_MODE: bool>(&mut self, off: u64, cdp: Option<&CdpState>) -> u64 {
+    fn dev_read(&mut self, off: u64) -> u64 {
         if off == 0x10 {
             let mut word = [0u8; 8];
             let n = self.arg.len().min(8);
@@ -603,9 +635,6 @@ impl<B: Backend> Vm<B> {
             return (self.inbox.len() - self.inbox_pos) as u64;
         }
         if off != 0 {
-            if CDP_MODE && off == 0x48 {
-                return dev_read_cdp(cdp);
-            }
             return 0;
         }
         self.reads += 1;
@@ -646,7 +675,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
-    fn dev_write<const CDP_MODE: bool>(&mut self, off: u64, v: u64, cdp: Option<&mut CdpState>) {
+    fn dev_write(&mut self, off: u64, v: u64) {
         match off {
             8 => self.results.push((self.current, v)),
             0x18 => self.blob.extend_from_slice(&v.to_le_bytes()),
@@ -676,39 +705,40 @@ impl<B: Backend> Vm<B> {
                 self.captured.push(format!("saved {}", path.display()));
                 self.blob.clear();
             }
-            0x50 | 0x58 | 0x60 if CDP_MODE => self.dev_write_cdp(off, v, cdp),
             _ => {}
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn dev_write_cdp(&mut self, off: u64, v: u64, cdp: Option<&mut CdpState>) {
-        match off {
-            0x50 => {
-                if let Some(frame) = cdp.and_then(|c| c.bridge.pop_host_frame())
+    fn mmio_cdp(&mut self, off: u64, value: Option<u64>, cdp: &mut CdpState) -> u64 {
+        match (off, value) {
+            (0x48, None) => {
+                cdp.guest_ready = true;
+                cdp.bridge.peek_host_len()
+            }
+            (0x50, Some(v)) => {
+                if let Some(frame) = cdp.bridge.pop_host_frame()
                     && !self.write_guest_va(v, &frame)
                 {
                     self.captured.push("cdp write translate failed".into());
                 }
+                0
             }
-            0x58 => {
-                if let Some(c) = cdp {
-                    c.tx_len = v as usize;
-                }
+            (0x58, Some(v)) => {
+                cdp.tx_len = v as usize;
+                0
             }
-            0x60 => {
-                let Some(c) = cdp else {
-                    return;
-                };
-                let len = std::mem::replace(&mut c.tx_len, 0);
+            (0x60, Some(v)) => {
+                let len = std::mem::replace(&mut cdp.tx_len, 0);
                 if let Some(frame) = self.read_guest_va(v, len) {
-                    c.bridge.on_guest_frame(frame);
+                    cdp.bridge.on_guest_frame(frame);
                 } else {
                     self.captured.push("cdp read translate failed".into());
                 }
+                0
             }
-            _ => {}
+            _ => 0,
         }
     }
 
@@ -824,13 +854,7 @@ impl<B: Backend> Vm<B> {
         Some(out)
     }
 
-    fn mmio<const CDP_MODE: bool>(
-        &mut self,
-        addr: u64,
-        size: u64,
-        value: Option<u64>,
-        cdp: Option<&mut CdpState>,
-    ) -> Result<u64, String> {
+    fn mmio(&mut self, addr: u64, size: u64, value: Option<u64>) -> Result<u64, String> {
         let result = if (UART..UART + UART_SIZE).contains(&addr) {
             match value {
                 Some(v) => {
@@ -842,10 +866,10 @@ impl<B: Backend> Vm<B> {
         } else if (DEV..DEV + DEV_SIZE).contains(&addr) {
             match value {
                 Some(v) => {
-                    self.dev_write::<CDP_MODE>(addr - DEV, v, cdp);
+                    self.dev_write(addr - DEV, v);
                     0
                 }
-                None => self.dev_read::<CDP_MODE>(addr - DEV, cdp.as_deref()),
+                None => self.dev_read(addr - DEV),
             }
         } else if (GIC_DIST..GIC_DIST + gic::DIST_SIZE).contains(&addr) {
             self.stats.gic_traps += 1;
@@ -910,19 +934,19 @@ impl<B: Backend> Vm<B> {
     }
 
     fn run_with_timeout(&mut self, timeout: Duration) -> Result<&'static str, String> {
-        self.run_inner::<false>(timeout, None)
+        self.run_inner(timeout, NoCdp)
     }
 
     #[cold]
     #[inline(never)]
     fn run_cdp(&mut self, timeout: Duration, cdp: &mut CdpState) -> Result<&'static str, String> {
-        self.run_inner::<true>(timeout, Some(cdp))
+        self.run_inner(timeout, cdp)
     }
 
-    fn run_inner<const CDP_MODE: bool>(
+    fn run_inner<C: CdpHook>(
         &mut self,
         timeout: Duration,
-        mut cdp: Option<&mut CdpState>,
+        mut cdp: C,
     ) -> Result<&'static str, String> {
         let deadline = Instant::now().checked_add(timeout);
         loop {
@@ -955,7 +979,13 @@ impl<B: Backend> Vm<B> {
                     self.stats.vtimer_exits += 1;
                     self.gic.raise(gic::VTIMER_INTID);
                 }
-                Exit::Idle => self.idle::<CDP_MODE>(cdp.as_deref()),
+                Exit::Idle => {
+                    if C::ACTIVE {
+                        self.idle_cdp(cdp.as_ref().unwrap())?;
+                    } else {
+                        self.idle();
+                    }
+                }
                 Exit::Hypercall => {
                     if let Some(why) = self.psci() {
                         return Ok(why);
@@ -966,7 +996,11 @@ impl<B: Backend> Vm<B> {
                     self.cpu.complete(v);
                 }
                 Exit::Mmio { addr, size, write } => {
-                    let v = self.mmio::<CDP_MODE>(addr, size, write, cdp.as_deref_mut())?;
+                    let v = if C::ACTIVE && (DEV + 0x48..=DEV + 0x60).contains(&addr) {
+                        self.mmio_cdp(addr - DEV, write, cdp.as_mut().unwrap())
+                    } else {
+                        self.mmio(addr, size, write)?
+                    };
                     if self.paused {
                         return Ok("paused");
                     }
@@ -1726,6 +1760,7 @@ fn cdp_cmd(args: &[String]) -> ExitCode {
     let mut cdp_state = CdpState {
         bridge: std::sync::Arc::clone(&bridge),
         tx_len: 0,
+        guest_ready: false,
     };
     vm.commands.push_back((CDP, String::new()));
     let guest_start = vm.guest_now();
@@ -1743,11 +1778,27 @@ fn cdp_cmd(args: &[String]) -> ExitCode {
 
     if let Some(handle) = child_handle {
         let code = handle.join().unwrap_or(1);
+        if !cdp_state.guest_ready {
+            let msg = match result {
+                Err(e) => e,
+                Ok(_) => "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)".into(),
+            };
+            eprintln!("FAIL: {msg}");
+            return ExitCode::from(2);
+        }
         if let Err(e) = result {
             eprintln!("FAIL: {e}");
             return ExitCode::FAILURE;
         }
         return ExitCode::from(code as u8);
+    }
+    if !cdp_state.guest_ready {
+        let msg = match result {
+            Err(e) => e,
+            Ok(_) => "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)".into(),
+        };
+        eprintln!("FAIL: {msg}");
+        return ExitCode::from(2);
     }
     let mut failures = Vec::new();
     check(clock, &vm.results, &mut failures);
@@ -2296,7 +2347,11 @@ mod tests {
                         unsafe { std::slice::from_raw_parts(self.ram.add(0x4000), self.rx_len) };
                     if rx[0] == 3 {
                         self.resets += 1;
-                        self.step = 0;
+                        self.tx_len = 1;
+                        unsafe {
+                            *self.ram.add(0x5000) = 3;
+                        }
+                        self.step = 2;
                     } else if rx[0] == 0 {
                         let req = std::str::from_utf8(&rx[1..]).unwrap_or("");
                         let id = if req.contains("\"id\":1") { 1 } else { 2 };
@@ -2390,12 +2445,79 @@ mod tests {
         let mut cdp_state = CdpState {
             bridge: std::sync::Arc::clone(&bridge),
             tx_len: 0,
+            guest_ready: false,
         };
         let res = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
         client.join().unwrap();
         assert_eq!(res, Ok("journey done"));
+        assert!(cdp_state.guest_ready);
         assert_eq!(vm.cpu.replies, 2);
         assert!(vm.cpu.resets >= 1);
+    }
+
+    struct PreCdpGuestBackend;
+
+    impl Backend for PreCdpGuestBackend {
+        const ID: &'static str = "pre-cdp-test";
+        fn new() -> Self {
+            PreCdpGuestBackend
+        }
+        fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
+        fn reg(&self, _r: u32) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _r: u32, _v: u64) {}
+        fn sys_reg(&self, id: u16) -> Option<u64> {
+            match id {
+                SYS_REG_CNTV_CTL_EL0 => Some(1),
+                SYS_REG_CNTV_CVAL_EL0 => Some(24_000_000 * 7200),
+                _ => None,
+            }
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            true
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            24_000_000
+        }
+        fn guest_counter(&self) -> u64 {
+            0
+        }
+        fn set_guest_counter(&mut self, _ticks: u64) {}
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+        fn run(&mut self) -> Exit {
+            Exit::Idle
+        }
+        fn complete(&mut self, _value: u64) {}
+        fn destroy(&mut self) {}
+    }
+
+    #[test]
+    fn cdp_rejects_snapshot_without_guest_cdp_support() {
+        let bridge = cdp::Bridge::new(Duration::from_secs(10), None);
+        let mut vm =
+            Vm::<PreCdpGuestBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let mut cdp_state = CdpState {
+            bridge,
+            tx_len: 0,
+            guest_ready: false,
+        };
+        let res = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
+        assert!(
+            res.as_ref()
+                .is_err_and(|e| e.contains("does not support CDP")),
+            "expected pre-CDP snapshot error, got {res:?}"
+        );
+        assert!(!cdp_state.guest_ready);
     }
 
     #[test]

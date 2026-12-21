@@ -26,6 +26,7 @@ struct BridgeState {
     active_ws: Option<(u64, mpsc::Sender<Vec<u8>>)>,
     http_waiters: HashMap<u64, mpsc::Sender<Vec<u8>>>,
     cdp_inflight: HashSet<u64>,
+    pending_resets: usize,
     closed: bool,
     last_disconnect: Instant,
 }
@@ -48,6 +49,7 @@ impl Bridge {
                 active_ws: None,
                 http_waiters: HashMap::new(),
                 cdp_inflight: HashSet::new(),
+                pending_resets: 0,
                 closed: false,
                 last_disconnect: now,
             }),
@@ -65,6 +67,7 @@ impl Bridge {
         s.active_ws = None;
         s.http_waiters.clear();
         s.cdp_inflight.clear();
+        s.pending_resets = 0;
         self.cv.notify_all();
     }
 
@@ -97,6 +100,13 @@ impl Bridge {
         let s = self.state.lock().unwrap();
         if s.closed || !s.host_to_guest.is_empty() {
             return IdleAction::Jump;
+        }
+        if s.pending_resets > 0 {
+            return if jump_mode {
+                IdleAction::Jump
+            } else {
+                IdleAction::RealPace
+            };
         }
         if s.active_ws.is_none() && s.http_waiters.is_empty() {
             return IdleAction::Park;
@@ -166,6 +176,9 @@ impl Bridge {
         match kind {
             FRAME_CDP => {
                 let mut s = self.state.lock().unwrap();
+                if s.pending_resets > 0 {
+                    return;
+                }
                 if let (Some(id), false) = cdp_msg_id(payload) {
                     s.cdp_inflight.remove(&id);
                 }
@@ -176,10 +189,16 @@ impl Bridge {
                     s.cdp_inflight.clear();
                     s.last_disconnect = Instant::now();
                     if !s.closed {
+                        s.pending_resets += 1;
                         s.host_to_guest.push_back(vec![FRAME_RESET]);
                     }
                     self.cv.notify_all();
                 }
+            }
+            FRAME_RESET => {
+                let mut s = self.state.lock().unwrap();
+                s.pending_resets = s.pending_resets.saturating_sub(1);
+                self.cv.notify_all();
             }
             FRAME_HTTP_RESP => {
                 if payload.len() < 8 {
@@ -201,6 +220,7 @@ impl Bridge {
         let (tx, rx) = mpsc::channel();
         let mut s = self.state.lock().unwrap();
         if s.active_ws.is_some() && !s.closed {
+            s.pending_resets += 1;
             s.host_to_guest.push_back(vec![FRAME_RESET]);
         }
         s.cdp_inflight.clear();
@@ -216,6 +236,7 @@ impl Bridge {
             s.cdp_inflight.clear();
             s.last_disconnect = Instant::now();
             if !s.closed {
+                s.pending_resets += 1;
                 s.host_to_guest.push_back(vec![FRAME_RESET]);
             }
             self.cv.notify_all();
@@ -474,18 +495,15 @@ fn handle_cdp_conn(bridge: Arc<Bridge>, port: u16, stream: TcpStream) {
         run_ws_session(bridge, reader);
         return;
     }
-    let (status, body) = if method == "GET"
-        && (path == "/json/version" || path.starts_with("/json/version?"))
-    {
+    let clean_path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    let (status, body) = if method == "GET" && clean_path == "/json/version" {
         (
             "200 OK",
             format!(
-                "{{\"Browser\":\"Chrome/159.0.0.0\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"HeadlessChrome/159.0.0.0\",\"V8-Version\":\"15.9.0\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\"}}"
+                "{{\"Browser\":\"Chrome/159.0.0.0\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"HeadlessChrome/159.0.0.0\",\"V8-Version\":\"159.0.0\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\"}}"
             ),
         )
-    } else if method == "GET"
-        && (path == "/json" || path == "/json/list" || path.starts_with("/json?"))
-    {
+    } else if method == "GET" && (clean_path == "/json" || clean_path == "/json/list") {
         ("200 OK", "[]".to_string())
     } else {
         ("404 Not Found", "{}".to_string())
@@ -831,15 +849,34 @@ mod tests {
         let bridge = Bridge::new(Duration::from_secs(10), None);
         let port = start_server(Arc::clone(&bridge), 0).unwrap();
 
-        let mut http = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        http.write_all(b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .unwrap();
-        let mut resp = String::new();
-        http.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(resp.contains(&format!(
-            "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\""
-        )));
+        for path in ["/json/version", "/json/version/", "/json/version/?t=1"] {
+            let mut http = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            http.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut resp = String::new();
+            http.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "path={path}");
+            assert!(resp.contains(&format!(
+                "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\""
+            )));
+        }
+        for path in ["/json", "/json/", "/json/list", "/json/list/"] {
+            let mut http = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            http.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut resp = String::new();
+            http.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "path={path}");
+            assert!(resp.ends_with("\r\n\r\n[]"), "path={path}");
+        }
+        {
+            let mut http = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            http.write_all(b"GET /json/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            http.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        }
 
         let guest_bridge = Arc::clone(&bridge);
         let guest = std::thread::spawn(move || {
@@ -856,6 +893,7 @@ mod tests {
                 let frame = guest_bridge.pop_host_frame().unwrap();
                 if frame[0] == FRAME_RESET {
                     resets += 1;
+                    guest_bridge.on_guest_frame(vec![FRAME_RESET]);
                     continue;
                 }
                 assert_eq!(frame[0], FRAME_CDP);
@@ -1041,6 +1079,8 @@ mod tests {
         bridge.detach_ws(ws_id);
         assert_eq!(bridge.idle_action(true), IdleAction::Jump);
         assert_eq!(bridge.pop_host_frame(), Some(vec![FRAME_RESET]));
+        assert_eq!(bridge.idle_action(true), IdleAction::Jump);
+        bridge.on_guest_frame(vec![FRAME_RESET]);
         assert_eq!(bridge.idle_action(true), IdleAction::Park);
     }
 }
