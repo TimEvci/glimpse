@@ -48,6 +48,7 @@ const CDP_EOF: u64 = u64::MAX;
 const FRAME_CDP: u8 = 0;
 const FRAME_HTTP_REQ: u8 = 1;
 const FRAME_HTTP_RESP: u8 = 2;
+const FRAME_RESET: u8 = 3;
 const CDP_WAIT: Duration = Duration::from_millis(10);
 const INBOX: usize = 16 << 20;
 const SETTLE_MS: u64 = 2000;
@@ -1072,19 +1073,42 @@ impl Browser {
 
     #[cold]
     #[inline(never)]
+    fn reset_cdp_client(&mut self, sessions: &mut Vec<String>) {
+        let _ = self.call_with_timeout(
+            None,
+            "Target.setAutoAttach",
+            "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}",
+            Duration::from_secs(2),
+        );
+        for sid in sessions.drain(..) {
+            let _ = self.call_with_timeout(
+                None,
+                "Target.detachFromTarget",
+                &format!("{{\"sessionId\":\"{sid}\"}}"),
+                Duration::from_secs(2),
+            );
+        }
+        while self.cdp_in.try_recv().is_ok() {}
+    }
+
+    #[cold]
+    #[inline(never)]
     fn bridge_cdp(&mut self, kmsg: &mut File) -> bool {
+        self.next_id = self.next_id.max(1_000_000_000);
         if !self.session.is_empty() {
             let session = std::mem::take(&mut self.session);
-            let _ = self.call(
+            let _ = self.call_with_timeout(
                 None,
                 "Target.detachFromTarget",
                 &format!("{{\"sessionId\":\"{session}\"}}"),
+                Duration::from_secs(2),
             );
         }
         while self.cdp_in.try_recv().is_ok() {}
         let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
         let (http_tx, http_rx) = mpsc::channel::<Vec<u8>>();
         let mut rx_buf: Vec<u8> = Vec::new();
+        let mut sessions: Vec<String> = Vec::new();
         loop {
             let mut busy = false;
             loop {
@@ -1134,6 +1158,9 @@ impl Browser {
                             let _ = tx.send(frame);
                         });
                     }
+                    FRAME_RESET => {
+                        self.reset_cdp_client(&mut sessions);
+                    }
                     _ => {}
                 }
             }
@@ -1143,11 +1170,15 @@ impl Browser {
             }
             while let Ok(msg) = self.cdp_in.try_recv() {
                 busy = true;
+                track_cdp_sessions(&mut sessions, &msg);
                 send_cdp_to_host(dev, &msg);
             }
             if !busy {
                 match self.cdp_in.recv_timeout(CDP_WAIT) {
-                    Ok(msg) => send_cdp_to_host(dev, &msg),
+                    Ok(msg) => {
+                        track_cdp_sessions(&mut sessions, &msg);
+                        send_cdp_to_host(dev, &msg);
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         log(kmsg, "error cdp pipe closed");
@@ -1156,6 +1187,24 @@ impl Browser {
                 }
             }
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn track_cdp_sessions(sessions: &mut Vec<String>, msg: &str) {
+    if msg.contains("\"method\":\"Target.attachedToTarget\"")
+        || (msg.contains("\"result\":{") && msg.contains("\"sessionId\":\""))
+    {
+        if let Some(sid) = field(msg, "sessionId")
+            && !sessions.iter().any(|s| s == sid)
+        {
+            sessions.push(sid.to_string());
+        }
+    } else if msg.contains("\"method\":\"Target.detachedFromTarget\"")
+        && let Some(sid) = field(msg, "sessionId")
+    {
+        sessions.retain(|s| s != sid);
     }
 }
 
@@ -1860,5 +1909,22 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert!(a.contains("window.__glimpse"));
         assert!(!a.contains('\n'));
+    }
+
+    #[test]
+    fn track_cdp_sessions_tracks_attach_and_detach() {
+        let mut sessions = Vec::new();
+        track_cdp_sessions(
+            &mut sessions,
+            r#"{"method":"Target.attachedToTarget","params":{"sessionId":"s1","targetInfo":{}}}"#,
+        );
+        track_cdp_sessions(&mut sessions, r#"{"id":2,"result":{"sessionId":"s2"}}"#);
+        track_cdp_sessions(&mut sessions, r#"{"id":3,"result":{"sessionId":"s1"}}"#);
+        assert_eq!(sessions, vec!["s1", "s2"]);
+        track_cdp_sessions(
+            &mut sessions,
+            r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"}}"#,
+        );
+        assert_eq!(sessions, vec!["s2"]);
     }
 }

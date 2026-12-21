@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,15 +8,24 @@ use std::time::{Duration, Instant};
 const FRAME_CDP: u8 = 0;
 const FRAME_HTTP_REQ: u8 = 1;
 const FRAME_HTTP_RESP: u8 = 2;
+const FRAME_RESET: u8 = 3;
 pub const CDP_EOF: u64 = u64::MAX;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME: usize = 64 << 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleAction {
+    Park,
+    RealPace,
+    Jump,
+}
+
 struct BridgeState {
     host_to_guest: VecDeque<Vec<u8>>,
     active_ws: Option<(u64, mpsc::Sender<Vec<u8>>)>,
     http_waiters: HashMap<u64, mpsc::Sender<Vec<u8>>>,
+    cdp_inflight: HashSet<u64>,
     closed: bool,
     last_disconnect: Instant,
 }
@@ -38,6 +47,7 @@ impl Bridge {
                 host_to_guest: VecDeque::new(),
                 active_ws: None,
                 http_waiters: HashMap::new(),
+                cdp_inflight: HashSet::new(),
                 closed: false,
                 last_disconnect: now,
             }),
@@ -54,6 +64,7 @@ impl Bridge {
         s.closed = true;
         s.active_ws = None;
         s.http_waiters.clear();
+        s.cdp_inflight.clear();
         self.cv.notify_all();
     }
 
@@ -67,8 +78,12 @@ impl Bridge {
         }
         if let Some(idle) = self.idle_timeout {
             let s = self.state.lock().unwrap();
+            let only_reset = s
+                .host_to_guest
+                .iter()
+                .all(|f| f.first() == Some(&FRAME_RESET));
             if s.active_ws.is_none()
-                && s.host_to_guest.is_empty()
+                && only_reset
                 && s.http_waiters.is_empty()
                 && s.last_disconnect.elapsed() >= idle
             {
@@ -78,15 +93,21 @@ impl Bridge {
         false
     }
 
-    pub fn should_wait_for_activity(&self) -> bool {
+    pub fn idle_action(&self, jump_mode: bool) -> IdleAction {
         let s = self.state.lock().unwrap();
-        !s.closed
-            && s.active_ws.is_none()
-            && s.host_to_guest.is_empty()
-            && s.http_waiters.is_empty()
+        if s.closed || !s.host_to_guest.is_empty() {
+            return IdleAction::Jump;
+        }
+        if s.active_ws.is_none() && s.http_waiters.is_empty() {
+            return IdleAction::Park;
+        }
+        if jump_mode && (!s.cdp_inflight.is_empty() || !s.http_waiters.is_empty()) {
+            return IdleAction::Jump;
+        }
+        IdleAction::RealPace
     }
 
-    pub fn wait_for_activity(&self, max_wait: Duration) {
+    pub fn wait_while_parked(&self, max_wait: Duration) {
         let s = self.state.lock().unwrap();
         if s.closed
             || !s.host_to_guest.is_empty()
@@ -98,12 +119,24 @@ impl Bridge {
         let _ = self.cv.wait_timeout(s, max_wait);
     }
 
-    fn push_host_frame(&self, frame: Vec<u8>) {
+    pub fn wait_for_host_frame(&self, max_wait: Duration) -> bool {
+        let s = self.state.lock().unwrap();
+        if s.closed || !s.host_to_guest.is_empty() {
+            return true;
+        }
+        let (s, _) = self.cv.wait_timeout(s, max_wait).unwrap();
+        s.closed || !s.host_to_guest.is_empty()
+    }
+
+    fn push_cdp_from_host(&self, payload: &[u8]) {
         let mut s = self.state.lock().unwrap();
         if s.closed {
             return;
         }
-        s.host_to_guest.push_back(frame);
+        if let (Some(id), true) = cdp_msg_id(payload) {
+            s.cdp_inflight.insert(id);
+        }
+        s.host_to_guest.push_back(encode_cdp(payload));
         self.cv.notify_all();
     }
 
@@ -112,10 +145,10 @@ impl Bridge {
             self.shutdown();
         }
         let s = self.state.lock().unwrap();
-        if let Some(front) = s.host_to_guest.front() {
-            front.len() as u64
-        } else if s.closed {
+        if s.closed {
             CDP_EOF
+        } else if let Some(front) = s.host_to_guest.front() {
+            front.len() as u64
         } else {
             0
         }
@@ -133,11 +166,19 @@ impl Bridge {
         match kind {
             FRAME_CDP => {
                 let mut s = self.state.lock().unwrap();
+                if let (Some(id), false) = cdp_msg_id(payload) {
+                    s.cdp_inflight.remove(&id);
+                }
                 if let Some((_, tx)) = &s.active_ws
                     && tx.send(payload.to_vec()).is_err()
                 {
                     s.active_ws = None;
+                    s.cdp_inflight.clear();
                     s.last_disconnect = Instant::now();
+                    if !s.closed {
+                        s.host_to_guest.push_back(vec![FRAME_RESET]);
+                    }
+                    self.cv.notify_all();
                 }
             }
             FRAME_HTTP_RESP => {
@@ -159,6 +200,10 @@ impl Bridge {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         let mut s = self.state.lock().unwrap();
+        if s.active_ws.is_some() && !s.closed {
+            s.host_to_guest.push_back(vec![FRAME_RESET]);
+        }
+        s.cdp_inflight.clear();
         s.active_ws = Some((id, tx));
         self.cv.notify_all();
         (id, rx)
@@ -168,7 +213,11 @@ impl Bridge {
         let mut s = self.state.lock().unwrap();
         if s.active_ws.as_ref().is_some_and(|(cur, _)| *cur == id) {
             s.active_ws = None;
+            s.cdp_inflight.clear();
             s.last_disconnect = Instant::now();
+            if !s.closed {
+                s.host_to_guest.push_back(vec![FRAME_RESET]);
+            }
             self.cv.notify_all();
         }
     }
@@ -199,6 +248,117 @@ fn encode_cdp(payload: &[u8]) -> Vec<u8> {
     out.push(FRAME_CDP);
     out.extend_from_slice(payload);
     out
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(b: &[u8], mut i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
+    i = skip_ws(b, i);
+    match *b.get(i)? {
+        b'"' => skip_json_string(b, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => i = skip_json_string(b, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+fn cdp_msg_id(b: &[u8]) -> (Option<u64>, bool) {
+    let mut i = skip_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return (None, false);
+    }
+    i += 1;
+    let mut id = None;
+    let mut has_method = false;
+    loop {
+        i = skip_ws(b, i);
+        if b.get(i) == Some(&b'}') || i >= b.len() {
+            break;
+        }
+        let key_start = i + 1;
+        let Some(key_end_quote) = skip_json_string(b, i) else {
+            break;
+        };
+        let key = &b[key_start..key_end_quote - 1];
+        i = skip_ws(b, key_end_quote);
+        if b.get(i) != Some(&b':') {
+            break;
+        }
+        i = skip_ws(b, i + 1);
+        if key == b"id" {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > start {
+                id = std::str::from_utf8(&b[start..i])
+                    .ok()
+                    .and_then(|s| s.parse().ok());
+            } else if let Some(next) = skip_json_value(b, start) {
+                i = next;
+            } else {
+                break;
+            }
+        } else {
+            if key == b"method" {
+                has_method = true;
+            }
+            let Some(next) = skip_json_value(b, i) else {
+                break;
+            };
+            i = next;
+        }
+        i = skip_ws(b, i);
+        if b.get(i) == Some(&b',') {
+            i += 1;
+        }
+    }
+    (id, has_method)
 }
 
 fn encode_http_req(req_id: u64, guest_port: u16, req: &[u8]) -> Vec<u8> {
@@ -355,12 +515,12 @@ fn run_ws_session(bridge: Arc<Bridge>, mut reader: BufReader<TcpStream>) {
         match read_ws_frame(&mut reader) {
             Ok(WsFrame::Text(data, fin)) | Ok(WsFrame::Binary(data, fin)) => {
                 if fin && !in_fragment {
-                    bridge.push_host_frame(encode_cdp(&data));
+                    bridge.push_cdp_from_host(&data);
                 } else {
                     assembled.extend_from_slice(&data);
                     in_fragment = !fin;
                     if fin {
-                        bridge.push_host_frame(encode_cdp(&assembled));
+                        bridge.push_cdp_from_host(&assembled);
                         assembled.clear();
                     }
                 }
@@ -372,7 +532,7 @@ fn run_ws_session(bridge: Arc<Bridge>, mut reader: BufReader<TcpStream>) {
                 assembled.extend_from_slice(&data);
                 if fin {
                     in_fragment = false;
-                    bridge.push_host_frame(encode_cdp(&assembled));
+                    bridge.push_cdp_from_host(&assembled);
                     assembled.clear();
                 }
             }
@@ -683,20 +843,26 @@ mod tests {
 
         let guest_bridge = Arc::clone(&bridge);
         let guest = std::thread::spawn(move || {
+            let mut resets = 0usize;
             loop {
                 let len = guest_bridge.peek_host_len();
                 if len == CDP_EOF {
                     break;
                 }
                 if len == 0 {
-                    guest_bridge.wait_for_activity(Duration::from_millis(10));
+                    guest_bridge.wait_while_parked(Duration::from_millis(10));
                     continue;
                 }
                 let frame = guest_bridge.pop_host_frame().unwrap();
+                if frame[0] == FRAME_RESET {
+                    resets += 1;
+                    continue;
+                }
                 assert_eq!(frame[0], FRAME_CDP);
                 let reply = format!("{{\"echo\":{}}}", String::from_utf8_lossy(&frame[1..]));
                 guest_bridge.on_guest_frame(encode_cdp(reply.as_bytes()));
             }
+            resets
         });
 
         for id in [1u32, 2u32] {
@@ -744,7 +910,8 @@ mod tests {
         }
 
         bridge.shutdown();
-        guest.join().unwrap();
+        let resets = guest.join().unwrap();
+        assert!(resets >= 1);
         assert_eq!(bridge.peek_host_len(), CDP_EOF);
     }
 
@@ -820,5 +987,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(bridge.is_closed());
+    }
+
+    #[test]
+    fn cdp_msg_id_parses_top_level_and_ignores_nested_keys() {
+        assert_eq!(
+            cdp_msg_id(br#"{"id":42,"method":"Browser.getVersion","params":{}}"#),
+            (Some(42), true)
+        );
+        assert_eq!(
+            cdp_msg_id(br#"{"id":42,"result":{"method":"GET","nested":{"id":99}}}"#),
+            (Some(42), false)
+        );
+        assert_eq!(
+            cdp_msg_id(br#"{"method":"Target.attachedToTarget","params":{"id":7}}"#),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn idle_action_paces_idle_client_and_jumps_only_inflight_or_queued() {
+        let bridge = Bridge::new(Duration::from_secs(10), None);
+        assert_eq!(bridge.idle_action(true), IdleAction::Park);
+        assert_eq!(bridge.idle_action(false), IdleAction::Park);
+
+        let (ws_id, _rx) = bridge.attach_ws();
+        assert_eq!(bridge.idle_action(true), IdleAction::RealPace);
+        assert_eq!(bridge.idle_action(false), IdleAction::RealPace);
+
+        bridge.push_cdp_from_host(br#"{"id":1,"method":"Browser.getVersion"}"#);
+        assert_eq!(bridge.idle_action(true), IdleAction::Jump);
+        assert_eq!(bridge.idle_action(false), IdleAction::Jump);
+
+        let frame = bridge.pop_host_frame().unwrap();
+        assert_eq!(frame[0], FRAME_CDP);
+        assert_eq!(bridge.idle_action(true), IdleAction::Jump);
+        assert_eq!(bridge.idle_action(false), IdleAction::RealPace);
+
+        bridge.on_guest_frame(encode_cdp(br#"{"id":1,"result":{"product":"Chrome"}}"#));
+        assert_eq!(bridge.idle_action(true), IdleAction::RealPace);
+
+        let b2 = Arc::clone(&bridge);
+        let t0 = Instant::now();
+        let woke = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            b2.push_cdp_from_host(br#"{"id":2,"method":"Target.getTargets"}"#);
+        });
+        assert!(bridge.wait_for_host_frame(Duration::from_secs(2)));
+        assert!(t0.elapsed() < Duration::from_millis(300));
+        woke.join().unwrap();
+        let _ = bridge.pop_host_frame();
+
+        bridge.detach_ws(ws_id);
+        assert_eq!(bridge.idle_action(true), IdleAction::Jump);
+        assert_eq!(bridge.pop_host_frame(), Some(vec![FRAME_RESET]));
+        assert_eq!(bridge.idle_action(true), IdleAction::Park);
     }
 }

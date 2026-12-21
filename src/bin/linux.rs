@@ -417,23 +417,6 @@ struct CdpState {
 
 #[cold]
 #[inline(never)]
-fn idle_cdp(cdp: &CdpState) {
-    if cdp.bridge.should_wait_for_activity() {
-        cdp.bridge.wait_for_activity(Duration::from_millis(50));
-    }
-    if cdp.bridge.is_timed_out() {
-        cdp.bridge.shutdown();
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn idle_real_cdp(cdp: &CdpState, d: Duration) {
-    cdp.bridge.wait_for_activity(d);
-}
-
-#[cold]
-#[inline(never)]
 fn dev_read_cdp(cdp: Option<&CdpState>) -> u64 {
     cdp.map_or(cdp::CDP_EOF, |c| c.bridge.peek_host_len())
 }
@@ -498,13 +481,61 @@ impl<B: Backend> Vm<B> {
         self.cpu.set_guest_counter(ticks);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn idle_cdp_step(&mut self, cdp: &CdpState) {
+        if cdp.bridge.is_timed_out() {
+            cdp.bridge.shutdown();
+        }
+        let ctl = self.sys_reg(SYS_REG_CNTV_CTL_EL0);
+        let armed = ctl & 0b11 == 0b01;
+        let deadline = self.sys_reg(SYS_REG_CNTV_CVAL_EL0);
+        let now = self.guest_now();
+        match cdp.bridge.idle_action(self.clock == Clock::Jump) {
+            cdp::IdleAction::Park => {
+                cdp.bridge.wait_while_parked(Duration::from_millis(50));
+                self.set_guest_now(now);
+            }
+            cdp::IdleAction::Jump => {
+                if armed && deadline > now {
+                    let wake_only = self.clock == Clock::Real;
+                    let max_wake = self.freq / 50;
+                    if !wake_only || deadline - now <= max_wake {
+                        self.stats.jumps += 1;
+                        self.stats.skipped_ticks += deadline - now;
+                        self.set_guest_now(deadline);
+                    }
+                }
+            }
+            cdp::IdleAction::RealPace => {
+                if armed && deadline > now {
+                    let d = Duration::from_nanos(
+                        ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
+                    );
+                    if cdp.bridge.wait_for_host_frame(d) {
+                        let after = self.guest_now();
+                        let max_wake = self.freq / 50;
+                        if deadline > after && deadline - after <= max_wake {
+                            self.stats.jumps += 1;
+                            self.stats.skipped_ticks += deadline - after;
+                            self.set_guest_now(deadline);
+                        }
+                    }
+                } else {
+                    cdp.bridge.wait_for_host_frame(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     fn idle<const CDP_MODE: bool>(&mut self, cdp: Option<&CdpState>) {
         self.stats.wfi += 1;
         if self.gic.irq_line() {
             return;
         }
         if CDP_MODE && let Some(cdp) = cdp {
-            idle_cdp(cdp);
+            self.idle_cdp_step(cdp);
+            return;
         }
         let ctl = self.sys_reg(SYS_REG_CNTV_CTL_EL0);
         let armed = ctl & 0b11 == 0b01;
@@ -523,11 +554,7 @@ impl<B: Backend> Vm<B> {
                 let d = Duration::from_nanos(
                     ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
                 );
-                if CDP_MODE && let Some(cdp) = cdp {
-                    idle_real_cdp(cdp, d);
-                } else {
-                    std::thread::sleep(d);
-                }
+                std::thread::sleep(d);
             }
         }
     }
@@ -1250,7 +1277,6 @@ fn parse_cmd(a: &str) -> (u64, String) {
         "world" => WORLD,
         "put" => PUT,
         "treehash" => TREEHASH,
-        "cdp" => CDP,
         _ => name
             .parse()
             .expect("sleep ms, 'browser', 'launch' or 'run[:mutant]'"),
@@ -2153,5 +2179,228 @@ mod tests {
         let res = vm.run_with_timeout(Duration::from_millis(20));
         assert_eq!(res, Err("VM run timed out".into()));
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    struct CdpMmioBackend {
+        ram: *mut u8,
+        guest_ticks: u64,
+        cval: u64,
+        step: usize,
+        rx_len: usize,
+        tx_len: usize,
+        resets: usize,
+        replies: usize,
+    }
+
+    impl Backend for CdpMmioBackend {
+        const ID: &'static str = "cdp-mmio-test";
+        fn new() -> Self {
+            CdpMmioBackend {
+                ram: std::ptr::null_mut(),
+                guest_ticks: 0,
+                cval: 240_000,
+                step: 0,
+                rx_len: 0,
+                tx_len: 0,
+                resets: 0,
+                replies: 0,
+            }
+        }
+        fn map_ram(&mut self, host: *mut u8, _guest: u64, _size: usize) {
+            self.ram = host;
+        }
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
+        fn reg(&self, _r: u32) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _r: u32, _v: u64) {}
+        fn sys_reg(&self, id: u16) -> Option<u64> {
+            match id {
+                SYS_REG_TCR_EL1 => Some(25),
+                SYS_REG_TTBR0_EL1 => Some(RAM_BASE + 0x1000),
+                SYS_REG_TTBR1_EL1 => Some(0),
+                SYS_REG_CNTV_CTL_EL0 => Some(1),
+                SYS_REG_CNTV_CVAL_EL0 => Some(self.cval),
+                _ => None,
+            }
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            true
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            24_000_000
+        }
+        fn guest_counter(&self) -> u64 {
+            self.guest_ticks
+        }
+        fn set_guest_counter(&mut self, ticks: u64) {
+            self.guest_ticks = ticks;
+        }
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+        fn run(&mut self) -> Exit {
+            match self.step {
+                0 => Exit::Mmio {
+                    addr: DEV + 0x48,
+                    size: 8,
+                    write: None,
+                },
+                1 => Exit::Mmio {
+                    addr: DEV + 0x50,
+                    size: 8,
+                    write: Some(0x0000),
+                },
+                2 => Exit::Mmio {
+                    addr: DEV + 0x58,
+                    size: 8,
+                    write: Some(self.tx_len as u64),
+                },
+                3 => Exit::Mmio {
+                    addr: DEV + 0x60,
+                    size: 8,
+                    write: Some(0x1000),
+                },
+                4 => {
+                    self.cval = self.guest_ticks + 240_000;
+                    self.step = 0;
+                    Exit::Idle
+                }
+                _ => Exit::Mmio {
+                    addr: DEV,
+                    size: 8,
+                    write: None,
+                },
+            }
+        }
+        fn complete(&mut self, value: u64) {
+            match self.step {
+                0 => {
+                    if value == cdp::CDP_EOF {
+                        self.step = 5;
+                    } else if value == 0 {
+                        self.step = 4;
+                    } else {
+                        self.rx_len = value as usize;
+                        self.step = 1;
+                    }
+                }
+                1 => {
+                    let rx =
+                        unsafe { std::slice::from_raw_parts(self.ram.add(0x4000), self.rx_len) };
+                    if rx[0] == 3 {
+                        self.resets += 1;
+                        self.step = 0;
+                    } else if rx[0] == 0 {
+                        let req = std::str::from_utf8(&rx[1..]).unwrap_or("");
+                        let id = if req.contains("\"id\":1") { 1 } else { 2 };
+                        let reply = format!(
+                            "{{\"id\":{id},\"result\":{{\"product\":\"HeadlessChrome/test\"}}}}"
+                        );
+                        let mut frame = Vec::with_capacity(1 + reply.len());
+                        frame.push(0);
+                        frame.extend_from_slice(reply.as_bytes());
+                        self.tx_len = frame.len();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                frame.as_ptr(),
+                                self.ram.add(0x5000),
+                                frame.len(),
+                            );
+                        }
+                        self.replies += 1;
+                        self.step = 2;
+                    } else {
+                        self.step = 0;
+                    }
+                }
+                2 => self.step = 3,
+                3 => self.step = 0,
+                _ => {}
+            }
+        }
+        fn destroy(&mut self) {}
+    }
+
+    #[test]
+    fn cdp_mmio_bridge_handles_two_connections_and_reset() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpStream;
+
+        let mut mem = vec![0u8; 64 * 1024];
+        let write_pte = |buf: &mut [u8], off: usize, val: u64| {
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_pte(&mut mem, 0x1000, (RAM_BASE + 0x2000) | 3);
+        write_pte(&mut mem, 0x2000, (RAM_BASE + 0x3000) | 3);
+        write_pte(&mut mem, 0x3000, (RAM_BASE + 0x4000) | 3);
+        write_pte(&mut mem, 0x3008, (RAM_BASE + 0x5000) | 3);
+
+        let bridge = cdp::Bridge::new(Duration::from_secs(10), None);
+        let port = cdp::start_server(std::sync::Arc::clone(&bridge), 0).unwrap();
+
+        let client_bridge = std::sync::Arc::clone(&bridge);
+        let client = std::thread::spawn(move || {
+            for id in [1u32, 2u32] {
+                let mut ws = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let req = format!(
+                    "GET /devtools/browser/glimpse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                );
+                ws.write_all(req.as_bytes()).unwrap();
+                let mut reader = BufReader::new(ws);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("HTTP/1.1 101 "));
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let payload = format!("{{\"id\":{id},\"method\":\"Browser.getVersion\"}}");
+                let mut frame = vec![0x81, 0x80 | payload.len() as u8, 1, 2, 3, 4];
+                for (i, b) in payload.bytes().enumerate() {
+                    frame.push(b ^ [1, 2, 3, 4][i & 3]);
+                }
+                reader.get_mut().write_all(&frame).unwrap();
+                let mut hdr = [0u8; 2];
+                reader.read_exact(&mut hdr).unwrap();
+                let len = (hdr[1] & 0x7f) as usize;
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let text = String::from_utf8(body).unwrap();
+                assert!(text.contains("\"product\":\"HeadlessChrome/test\""));
+                reader
+                    .get_mut()
+                    .write_all(&[0x88, 0x80, 0, 0, 0, 0])
+                    .unwrap();
+            }
+            client_bridge.shutdown();
+        });
+
+        let mut vm = Vm::<CdpMmioBackend>::new(mem.as_mut_ptr(), Clock::Jump, Instant::now());
+        let mut cdp_state = CdpState {
+            bridge: std::sync::Arc::clone(&bridge),
+            tx_len: 0,
+        };
+        let res = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
+        client.join().unwrap();
+        assert_eq!(res, Ok("journey done"));
+        assert_eq!(vm.cpu.replies, 2);
+        assert!(vm.cpu.resets >= 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn parse_cmd_rejects_cdp_outside_cdp_subcommand() {
+        let _ = parse_cmd("cdp");
     }
 }
