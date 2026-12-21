@@ -344,6 +344,27 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
             if keys.contains(&"target") {
                 target(&at, a.get("target"), errors);
             }
+            if kind == "url" {
+                let has_glob = match a.get("glob") {
+                    Some(Json::Str(s)) if !s.is_empty() => true,
+                    Some(_) => {
+                        errors.push(format!("{at}.glob: must be a non-empty string"));
+                        false
+                    }
+                    None => false,
+                };
+                let has_regex = match a.get("regex") {
+                    Some(Json::Str(s)) if !s.is_empty() => true,
+                    Some(_) => {
+                        errors.push(format!("{at}.regex: must be a non-empty string"));
+                        false
+                    }
+                    None => false,
+                };
+                if !has_glob && !has_regex && a.get("glob").is_none() && a.get("regex").is_none() {
+                    errors.push(format!("{at}: url check needs \"glob\" or \"regex\""));
+                }
+            }
             let http = (kind == "http").then(|| {
                 let url = need_str(&at, a, "get", errors).unwrap_or("").to_string();
                 (
@@ -841,28 +862,26 @@ impl Property {
             } => {
                 let mut diffs = Vec::new();
                 for o in on {
-                    let key = if o == "frame:final" {
-                        "frame:final".to_string()
-                    } else {
-                        o.clone()
-                    };
-                    let values: Vec<(&str, String)> = names
+                    let values: Vec<(&str, Option<&str>)> = names
                         .iter()
                         .map(|n| {
                             let b = branches.iter().find(|(bn, _)| bn == n).map(|x| x.1);
-                            (
-                                n.as_str(),
-                                b.and_then(|b| b.obs.get(&key).cloned())
-                                    .unwrap_or_else(|| "<missing>".into()),
-                            )
+                            (n.as_str(), b.and_then(|b| b.obs.get(o).map(String::as_str)))
                         })
                         .collect();
-                    if values.iter().any(|v| v.1 != values[0].1) {
+                    let missing: Vec<&str> = values
+                        .iter()
+                        .filter(|(_, v)| v.is_none())
+                        .map(|(n, _)| *n)
+                        .collect();
+                    if !missing.is_empty() {
+                        diffs.push(format!("{o} missing in {}", missing.join(", ")));
+                    } else if values.iter().any(|v| v.1 != values[0].1) {
                         diffs.push(format!(
                             "{o} differs ({})",
                             values
                                 .iter()
-                                .map(|(n, v)| format!("{n}={v}"))
+                                .map(|(n, v)| format!("{n}={}", v.unwrap_or("<missing>")))
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         ));
@@ -1274,5 +1293,93 @@ mod tests {
                 "shot final"
             ]
         );
+    }
+
+    #[test]
+    fn url_expect_requires_glob_or_regex() {
+        let missing = Json::parse(
+            r#"{
+                "case": "empty-url",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [{ "expect": "url" }]
+            }"#,
+        )
+        .expect("valid JSON");
+        let errs = Case::from_json(&missing)
+            .err()
+            .expect("empty url check must fail");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("glob") && e.contains("regex"))
+        );
+
+        let empty_glob = Json::parse(
+            r#"{
+                "case": "empty-glob",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [{ "expect": "url", "glob": "" }]
+            }"#,
+        )
+        .expect("valid JSON");
+        assert!(Case::from_json(&empty_glob).is_err());
+
+        let with_glob = parse_case(
+            r#"{
+                "case": "ok-glob",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [{ "expect": "url", "glob": "**/dashboard" }]
+            }"#,
+        );
+        assert_eq!(with_glob.actions.len(), 1);
+
+        let with_regex = parse_case(
+            r#"{
+                "case": "ok-regex",
+                "world": { "snapshot": "target/snap-warm" },
+                "actions": [{ "expect": "url", "regex": "/dashboard$" }]
+            }"#,
+        );
+        assert_eq!(with_regex.actions.len(), 1);
+    }
+
+    #[test]
+    fn same_property_fails_when_observation_missing() {
+        let make = |entries: &[(&str, &str)]| Branch {
+            obs: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            console: Vec::new(),
+            errors: Vec::new(),
+            exits: 0,
+            wakes: 0,
+            guest_ms: 0.0,
+            host_ms: 0.0,
+            memory_hits: Default::default(),
+        };
+        let prop = Property::Same {
+            branches: vec!["a".into(), "b".into()],
+            on: vec!["text".into()],
+        };
+
+        let empty_a = make(&[]);
+        let empty_b = make(&[]);
+        let (ok, msg) = prop.check(&[("a", &empty_a), ("b", &empty_b)]);
+        assert!(!ok);
+        assert!(msg.contains("missing"));
+
+        let present_a = make(&[("text", "same")]);
+        let (ok, msg) = prop.check(&[("a", &present_a), ("b", &empty_b)]);
+        assert!(!ok);
+        assert!(msg.contains("missing"));
+
+        let present_b = make(&[("text", "same")]);
+        let (ok, _) = prop.check(&[("a", &present_a), ("b", &present_b)]);
+        assert!(ok);
+
+        let diff_b = make(&[("text", "other")]);
+        let (ok, msg) = prop.check(&[("a", &present_a), ("b", &diff_b)]);
+        assert!(!ok);
+        assert!(msg.contains("differs"));
     }
 }
