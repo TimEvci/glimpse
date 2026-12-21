@@ -153,6 +153,13 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&json[at..at + json[at..].find('"')?])
 }
 
+fn recv_deadline(rx: &mpsc::Receiver<String>, deadline: Instant) -> Option<String> {
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())?;
+    rx.recv_timeout(left).ok()
+}
+
 struct Request {
     loader: String,
     url: String,
@@ -283,6 +290,16 @@ impl Browser {
     }
 
     fn call(&mut self, session: Option<&str>, method: &str, params: &str) -> Option<String> {
+        self.call_with_timeout(session, method, params, TIMEOUT)
+    }
+
+    fn call_with_timeout(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: &str,
+        timeout: Duration,
+    ) -> Option<String> {
         let id = self.next_id;
         self.next_id += 1;
         let session = session
@@ -291,8 +308,9 @@ impl Browser {
         let msg = format!("{{\"id\":{id}{session},\"method\":\"{method}\",\"params\":{params}}}\0");
         self.cdp_out.write_all(msg.as_bytes()).ok()?;
         let want = format!("\"id\":{id},");
+        let deadline = Instant::now() + timeout;
         loop {
-            let m = self.cdp_in.recv_timeout(TIMEOUT).ok()?;
+            let m = recv_deadline(&self.cdp_in, deadline)?;
             if m.starts_with(&format!("{{{want}")) || m.contains(&want) && !m.contains("\"method\"")
             {
                 return Some(m);
@@ -640,9 +658,14 @@ impl Browser {
     }
 
     fn wait_event(&mut self, method: &str) -> Option<()> {
+        self.wait_event_with_timeout(method, TIMEOUT)
+    }
+
+    fn wait_event_with_timeout(&mut self, method: &str, timeout: Duration) -> Option<()> {
         let want = format!("\"method\":\"{method}\"");
+        let deadline = Instant::now() + timeout;
         loop {
-            let m = self.cdp_in.recv_timeout(TIMEOUT).ok()?;
+            let m = recv_deadline(&self.cdp_in, deadline)?;
             if m.contains(&want) {
                 return Some(());
             }
@@ -1262,16 +1285,50 @@ fn wait_http(url: &str, timeout: Duration) -> bool {
         .split_once('/')
         .map(|(h, p)| (h, format!("/{p}")))
         .unwrap_or((rest, "/".into()));
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&host) else {
+        return false;
+    };
+    let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+    if addrs.is_empty() {
+        return false;
+    }
     let until = Instant::now() + timeout;
     while Instant::now() < until {
-        if let Ok(mut s) = std::net::TcpStream::connect(host) {
-            let _ = s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes());
-            let mut head = [0u8; 12];
-            if s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3') {
-                return true;
+        for &addr in &addrs {
+            let Some(left) = until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return false;
+            };
+            if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, left) {
+                let Some(left) = until
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return false;
+                };
+                if s.set_write_timeout(Some(left)).is_ok()
+                    && s.set_read_timeout(Some(left)).is_ok()
+                    && s.write_all(
+                        format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes(),
+                    )
+                    .is_ok()
+                {
+                    let mut head = [0u8; 12];
+                    if s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3') {
+                        return true;
+                    }
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let Some(left) = until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return false;
+        };
+        std::thread::sleep(Duration::from_millis(50).min(left));
     }
     false
 }
@@ -1602,6 +1659,93 @@ fn put(kmsg: &mut File, arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_browser() -> (Browser, mpsc::Sender<String>, File) {
+        let (r_fd, w_fd) = os_pipe();
+        let (_console_tx, console) = mpsc::channel();
+        let (cdp_tx, cdp_in) = mpsc::channel();
+        let child = Command::new("true").spawn().expect("spawn true");
+        let browser = Browser {
+            child,
+            console,
+            cdp_out: unsafe { File::from_raw_fd(w_fd) },
+            cdp_in,
+            next_id: 1,
+            session: String::new(),
+            dom_ax_enabled: false,
+            page_js_ready: false,
+            inflight: Default::default(),
+            net_active: Instant::now(),
+            offsite: Vec::new(),
+        };
+        (browser, cdp_tx, unsafe { File::from_raw_fd(r_fd) })
+    }
+
+    #[test]
+    fn browser_call_respects_overall_deadline_under_event_stream() {
+        let (mut browser, tx, _sink) = test_browser();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if tx
+                    .send("{\"method\":\"Runtime.consoleAPICalled\"}".into())
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let t0 = Instant::now();
+        let res = browser.call_with_timeout(None, "Page.reload", "{}", Duration::from_millis(60));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = browser.child.wait();
+        assert!(res.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn browser_wait_event_respects_overall_deadline_under_event_stream() {
+        let (mut browser, tx, _sink) = test_browser();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if tx
+                    .send("{\"method\":\"Network.loadingFinished\"}".into())
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let t0 = Instant::now();
+        let res = browser.wait_event_with_timeout("Page.loadEventFired", Duration::from_millis(60));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = browser.child.wait();
+        assert!(res.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_http_times_out_on_stalled_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let t0 = Instant::now();
+        let ok = wait_http(&format!("http://{addr}/health"), Duration::from_millis(80));
+        assert!(!ok);
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        let _ = handle.join();
+    }
 
     #[test]
     fn add_ms_carries_nanoseconds() {
