@@ -1403,7 +1403,14 @@ mod tests {
         assert_eq!(branches.len(), 1);
         assert_eq!(
             branches[0].1,
-            vec!["advance 10000", "settle", "warp 7200000", "settle"]
+            vec![
+                "netwatch",
+                "advance 10000",
+                "settle",
+                "warp 7200000",
+                "settle",
+                "offsite"
+            ]
         );
     }
 }
