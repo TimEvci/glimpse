@@ -43,6 +43,14 @@ const ACTION: u64 = BROWSER | 3;
 const WORLD: u64 = BROWSER | 4;
 const PUT: u64 = BROWSER | 5;
 const TREEHASH: u64 = BROWSER | 6;
+const CDP: u64 = BROWSER | 7;
+const CDP_READY: u64 = 0x4344_5031;
+const CDP_EOF: u64 = u64::MAX;
+const FRAME_CDP: u8 = 0;
+const FRAME_HTTP_REQ: u8 = 1;
+const FRAME_HTTP_RESP: u8 = 2;
+const FRAME_RESET: u8 = 3;
+const CDP_WAIT: Duration = Duration::from_millis(10);
 const INBOX: usize = 16 << 20;
 const DEV_WARP_WORD: usize = 9;
 const SETTLE_MS: u64 = 2000;
@@ -1073,6 +1081,182 @@ impl Browser {
         self.call(Some(&session), "Runtime.evaluate", &expr)?;
         self.wait_console(kmsg, "DONE")
     }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_cdp_client(&mut self, sessions: &mut Vec<String>) {
+        let _ = self.call_with_timeout(
+            None,
+            "Target.setAutoAttach",
+            "{\"autoAttach\":false,\"waitForDebuggerOnStart\":false,\"flatten\":true}",
+            Duration::from_secs(2),
+        );
+        for sid in sessions.drain(..) {
+            let _ = self.call_with_timeout(
+                None,
+                "Target.detachFromTarget",
+                &format!("{{\"sessionId\":\"{sid}\"}}"),
+                Duration::from_secs(2),
+            );
+        }
+        while self.cdp_in.try_recv().is_ok() {}
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bridge_cdp(&mut self, kmsg: &mut File) -> bool {
+        let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+        unsafe { dev.add(10).write_volatile(CDP_READY) };
+        self.next_id = self.next_id.max(1_000_000_000);
+        if !self.session.is_empty() {
+            let session = std::mem::take(&mut self.session);
+            let _ = self.call_with_timeout(
+                None,
+                "Target.detachFromTarget",
+                &format!("{{\"sessionId\":\"{session}\"}}"),
+                Duration::from_secs(2),
+            );
+        }
+        while self.cdp_in.try_recv().is_ok() {}
+        let (http_tx, http_rx) = mpsc::channel::<Vec<u8>>();
+        let mut rx_buf: Vec<u8> = Vec::new();
+        let mut sessions: Vec<String> = Vec::new();
+        loop {
+            let mut busy = false;
+            loop {
+                let len = unsafe { dev.add(10).read_volatile() };
+                if len == 0 {
+                    break;
+                }
+                if len == CDP_EOF {
+                    return true;
+                }
+                busy = true;
+                let n = len as usize;
+                if rx_buf.len() < n {
+                    rx_buf.resize(n, 0);
+                }
+                for off in (0..n).step_by(4096) {
+                    unsafe { rx_buf.as_mut_ptr().add(off).write_volatile(0) };
+                }
+                if n > 0 {
+                    unsafe { rx_buf.as_mut_ptr().add(n - 1).write_volatile(0) };
+                }
+                unsafe { dev.add(11).write_volatile(rx_buf.as_ptr() as u64) };
+                if n == 0 {
+                    continue;
+                }
+                match rx_buf[0] {
+                    FRAME_CDP => {
+                        if self.cdp_out.write_all(&rx_buf[1..n]).is_err()
+                            || self.cdp_out.write_all(&[0]).is_err()
+                            || self.cdp_out.flush().is_err()
+                        {
+                            log(kmsg, "error cdp write failed");
+                            return false;
+                        }
+                    }
+                    FRAME_HTTP_REQ if n >= 11 => {
+                        let req_id = u64::from_le_bytes(rx_buf[1..9].try_into().unwrap());
+                        let port = u16::from_le_bytes(rx_buf[9..11].try_into().unwrap());
+                        let req = rx_buf[11..n].to_vec();
+                        let tx = http_tx.clone();
+                        std::thread::spawn(move || {
+                            let resp = proxy_local_http(port, &req);
+                            let mut frame = Vec::with_capacity(9 + resp.len());
+                            frame.push(FRAME_HTTP_RESP);
+                            frame.extend_from_slice(&req_id.to_le_bytes());
+                            frame.extend_from_slice(&resp);
+                            let _ = tx.send(frame);
+                        });
+                    }
+                    FRAME_RESET => {
+                        self.reset_cdp_client(&mut sessions);
+                        send_host_frame(dev, &[FRAME_RESET]);
+                    }
+                    _ => {}
+                }
+            }
+            while let Ok(frame) = http_rx.try_recv() {
+                busy = true;
+                send_host_frame(dev, &frame);
+            }
+            while let Ok(msg) = self.cdp_in.try_recv() {
+                busy = true;
+                track_cdp_sessions(&mut sessions, &msg);
+                send_cdp_to_host(dev, &msg);
+            }
+            if !busy {
+                match self.cdp_in.recv_timeout(CDP_WAIT) {
+                    Ok(msg) => {
+                        track_cdp_sessions(&mut sessions, &msg);
+                        send_cdp_to_host(dev, &msg);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        log(kmsg, "error cdp pipe closed");
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn track_cdp_sessions(sessions: &mut Vec<String>, msg: &str) {
+    if msg.contains("\"method\":\"Target.attachedToTarget\"")
+        || (msg.contains("\"result\":{") && msg.contains("\"sessionId\":\""))
+    {
+        if let Some(sid) = field(msg, "sessionId")
+            && !sessions.iter().any(|s| s == sid)
+        {
+            sessions.push(sid.to_string());
+        }
+    } else if msg.contains("\"method\":\"Target.detachedFromTarget\"")
+        && let Some(sid) = field(msg, "sessionId")
+    {
+        sessions.retain(|s| s != sid);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn send_host_frame(dev: *mut u64, frame: &[u8]) {
+    unsafe {
+        dev.add(12).write_volatile(frame.len() as u64);
+        dev.add(13).write_volatile(frame.as_ptr() as u64);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn send_cdp_to_host(dev: *mut u64, msg: &str) {
+    let mut frame = Vec::with_capacity(1 + msg.len());
+    frame.push(FRAME_CDP);
+    frame.extend_from_slice(msg.as_bytes());
+    send_host_frame(dev, &frame);
+}
+
+#[cold]
+#[inline(never)]
+fn proxy_local_http(port: u16, req: &[u8]) -> Vec<u8> {
+    let fallback =
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return fallback;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    if s.write_all(req).is_err() {
+        return fallback;
+    }
+    let mut resp = Vec::new();
+    if s.read_to_end(&mut resp).is_err() || resp.is_empty() {
+        return fallback;
+    }
+    resp
 }
 
 const SETTLE_WINDOW: Duration = Duration::from_millis(400);
@@ -1233,6 +1417,10 @@ fn main() {
                         .as_mut()
                         .is_some_and(|b| b.run(&mut kmsg, &mutant).is_some())
                 })
+            }
+            CDP => {
+                let _ = read_arg(cmd);
+                timed(|| browser.as_mut().is_some_and(|b| b.bridge_cdp(&mut kmsg)))
             }
             ms => timed(|| {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -1743,5 +1931,22 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert!(a.contains("window.__glimpse"));
         assert!(!a.contains('\n'));
+    }
+
+    #[test]
+    fn track_cdp_sessions_tracks_attach_and_detach() {
+        let mut sessions = Vec::new();
+        track_cdp_sessions(
+            &mut sessions,
+            r#"{"method":"Target.attachedToTarget","params":{"sessionId":"s1","targetInfo":{}}}"#,
+        );
+        track_cdp_sessions(&mut sessions, r#"{"id":2,"result":{"sessionId":"s2"}}"#);
+        track_cdp_sessions(&mut sessions, r#"{"id":3,"result":{"sessionId":"s1"}}"#);
+        assert_eq!(sessions, vec!["s1", "s2"]);
+        track_cdp_sessions(
+            &mut sessions,
+            r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"}}"#,
+        );
+        assert_eq!(sessions, vec!["s2"]);
     }
 }

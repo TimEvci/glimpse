@@ -15,11 +15,36 @@ ARMS = {
     "4-27": (".", cases("--jobs", "10", "--worlds", "poll", *SKIP), {"GLIMPSE_SETTLE": "off"}),
     "5": (".", cases("--jobs", "10", "--runner", "process"), {}),
     "5-27": (".", cases("--jobs", "10", "--runner", "process", *SKIP), {}),
+    "6": (
+        ".",
+        [
+            "target/release/linux",
+            "cdp",
+            "target/qs-anon",
+            "jump",
+            "--forward",
+            "APP_URL=3100:3100",
+            "--forward",
+            "FAKEPAY_API_URL=0:4010",
+            "--forward",
+            "MAIL_API_URL=0:1080",
+            "--cwd",
+            REFAPP,
+            "--",
+            "pnpm",
+            "exec",
+            "playwright",
+            "test",
+            "--config",
+            "../pw/playwright.config.ts",
+        ],
+        {},
+    ),
 }
 arm, runs = sys.argv[1], int(sys.argv[2])
 cwd, cmd, env = ARMS[arm]
 env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": os.path.abspath(REFAPP) + "/.playwright-browsers", "NEXT_TELEMETRY_DISABLED": "1", **env}
-if arm == "0":
+if arm in ("0", "6"):
     env["NODE_OPTIONS"] = "--require " + os.path.abspath(REFAPP) + "/scripts/no-network.cjs"
 os.makedirs("target/levers", exist_ok=True)
 for i in range(runs):

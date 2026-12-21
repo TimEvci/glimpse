@@ -26,5 +26,5 @@ elif [ "${1:-}" = worlds ]; then
   shift
   target/release/linux worlds "$@"
 else
-  target/release/linux boot "$KERNEL" target/initrd.cpio "$@"
+  GLIMPSE_GUEST_INIT_HASH="$(guest_init_hash)" target/release/linux boot "$KERNEL" target/initrd.cpio "$@"
 fi
