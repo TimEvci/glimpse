@@ -63,7 +63,10 @@ mod os {
         pub fn pipe(fds: *mut i32) -> i32;
         pub fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
         pub fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+        pub fn close(fd: i32) -> i32;
         pub fn _exit(code: i32) -> !;
+        #[cfg(test)]
+        pub fn kill(pid: i32, sig: i32) -> i32;
     }
     #[repr(C)]
     #[derive(Default)]
@@ -146,6 +149,7 @@ const CHUNK: usize = 0x4000;
 const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_PRIVATE: i32 = 0x02;
 const CPSR_EL1H_MASKED: u64 = 0x3c5;
+const DEFAULT_VM_TIMEOUT_SECS: u64 = 180;
 
 const PSCI_VERSION: u64 = 0x8400_0000;
 const PSCI_MIGRATE_INFO_TYPE: u64 = 0x8400_0006;
@@ -874,12 +878,26 @@ impl<B: Backend> Vm<B> {
     }
 
     fn run(&mut self) -> Result<&'static str, String> {
+        let timeout = std::env::var("GLIMPSE_VM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(DEFAULT_VM_TIMEOUT_SECS));
+        self.run_with_timeout(timeout)
+    }
+
+    fn run_with_timeout(&mut self, timeout: Duration) -> Result<&'static str, String> {
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             let line = self.gic.irq_line();
             self.cpu.set_irq(line);
             let t_run = Instant::now();
+            if deadline.is_some_and(|d| t_run >= d) {
+                return Err("VM run timed out".into());
+            }
             let exit = self.cpu.run();
-            let dt = t_run.elapsed().as_secs_f64() * 1e3;
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(t_run).as_secs_f64() * 1e3;
             self.stats.exits += 1;
             if self.ready_at.is_none() {
                 let kind = match &exit {
@@ -921,6 +939,9 @@ impl<B: Backend> Vm<B> {
                     }
                 }
                 Exit::Error(e) => return Err(e),
+            }
+            if deadline.is_some_and(|d| now >= d) {
+                return Err("VM run timed out".into());
             }
         }
     }
@@ -2070,5 +2091,57 @@ mod tests {
             std::fs::read(tmp.join("one.raw")).unwrap()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct StallBackend;
+
+    impl Backend for StallBackend {
+        const ID: &'static str = "stall";
+        fn new() -> Self {
+            StallBackend
+        }
+        fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
+        fn reg(&self, _r: u32) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _r: u32, _v: u64) {}
+        fn sys_reg(&self, _id: u16) -> Option<u64> {
+            None
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            true
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            24_000_000
+        }
+        fn guest_counter(&self) -> u64 {
+            0
+        }
+        fn set_guest_counter(&mut self, _ticks: u64) {}
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+        fn run(&mut self) -> Exit {
+            std::thread::sleep(Duration::from_millis(2));
+            Exit::Canceled
+        }
+        fn complete(&mut self, _value: u64) {}
+        fn destroy(&mut self) {}
+    }
+
+    #[test]
+    fn vm_run_times_out_when_deadline_expires() {
+        let mut vm = Vm::<StallBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let t0 = Instant::now();
+        let res = vm.run_with_timeout(Duration::from_millis(20));
+        assert_eq!(res, Err("VM run timed out".into()));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }
