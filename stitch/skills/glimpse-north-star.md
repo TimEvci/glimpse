@@ -22,7 +22,7 @@ Glimpse makes the agent check loop for web apps faster than a human could notice
 | --- | --- | --- |
 | Glimpse on free `ubuntu-latest` | does not run; only `probes/kvm` | full CI job, push to green verdicts, under 60 s including setup |
 | Full Quayside suite on `ubuntu-latest` | does not run | under 2 s wall |
-| Full Quayside e2e suite, 28 cases, warm worlds | 11.2 s wall, 29 CPU s | under 0.5 s |
+| Full Quayside e2e suite, 28 cases, warm worlds | 3.8 s wall, 21.6 CPU s (since #16, which also adds a 29th case) | under 0.5 s |
 | 27 cases without the 2-hour clock move | 2.7 s wall, 18.5 CPU s | under 0.2 s wall, under 1 CPU s |
 | Code change to all verdicts (build, layers, cases) | about 21 s | under 1 s |
 | Guest time moved per host second, idle world | about 550x | 1,000,000x |
