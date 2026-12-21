@@ -1,10 +1,44 @@
-import io, os, struct, subprocess, sys, tarfile, urllib.request, zlib
+import io, os, platform, struct, subprocess, sys, tarfile, urllib.request, zlib
 
-ALPINE = sys.argv[1]
-OUT = sys.argv[2]
-ROOTS = [a for a in sys.argv[3:] if ":" not in a]
-PICKS = [a.split(":", 1) for a in sys.argv[3:] if ":" in a]
 MIRROR = os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine/latest-stable")
+
+
+def normalize_arch(raw):
+    arch = raw.lower()
+    if arch in ("arm64", "aarch64"):
+        return "aarch64"
+    if arch in ("x86_64", "amd64"):
+        return "x86_64"
+    raise SystemExit(f"unsupported arch: {raw}")
+
+
+def parse_args(argv):
+    arch = None
+    pos = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--arch":
+            if i + 1 >= len(argv):
+                raise SystemExit("missing value for --arch")
+            arch = argv[i + 1]
+            i += 2
+        elif arg.startswith("--arch="):
+            arch = arg.split("=", 1)[1]
+            i += 1
+        else:
+            pos.append(arg)
+            i += 1
+    if len(pos) < 2:
+        raise SystemExit("usage: alpine_rootfs.py [--arch ARCH] ALPINE_DIR OUT_DIR [PKG ...]")
+    resolved_arch = normalize_arch(arch or os.environ.get("GLIMPSE_ARCH") or platform.machine())
+    return resolved_arch, pos[0], pos[1], pos[2:]
+
+
+ARCH, ALPINE, OUT, SPEC = parse_args(sys.argv[1:])
+ROOTS = [a for a in SPEC if ":" not in a]
+PICKS = [a.split(":", 1) for a in SPEC if ":" in a]
+CACHE_DIR = os.path.join(ALPINE, ARCH)
 
 
 def extract_apkindex(archive_path):
@@ -24,14 +58,14 @@ def extract_apkindex(archive_path):
 
 
 def ensure_index(repo):
-    idx_dir = os.path.join(ALPINE, f"idx-{repo}")
+    idx_dir = os.path.join(CACHE_DIR, f"idx-{repo}")
     idx_file = os.path.join(idx_dir, "APKINDEX")
     if os.path.exists(idx_file):
         return idx_file
     os.makedirs(idx_dir, exist_ok=True)
     archive = os.path.join(idx_dir, "APKINDEX.tar.gz")
     part = archive + ".part"
-    url = f"{MIRROR}/{repo}/aarch64/APKINDEX.tar.gz"
+    url = f"{MIRROR}/{repo}/{ARCH}/APKINDEX.tar.gz"
     try:
         urllib.request.urlretrieve(url, part)
         os.replace(part, archive)
@@ -67,11 +101,11 @@ def index():
 
 
 def fetch(name, version, repo):
-    path = os.path.join(ALPINE, "apk", f"{name}-{version}.apk")
+    path = os.path.join(CACHE_DIR, "apk", f"{name}-{version}.apk")
     if not os.path.exists(path):
-        url = f"{MIRROR}/{repo}/aarch64/{name}-{version}.apk"
+        url = f"{MIRROR}/{repo}/{ARCH}/{name}-{version}.apk"
         urllib.request.urlretrieve(url, path + ".part")
-        os.rename(path + ".part", path)
+        os.replace(path + ".part", path)
     return path
 
 
@@ -106,7 +140,7 @@ def needed(path):
 
 def main():
     pkgs, provides = index()
-    os.makedirs(os.path.join(ALPINE, "apk"), exist_ok=True)
+    os.makedirs(os.path.join(CACHE_DIR, "apk"), exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     todo, done, missing = list(ROOTS), set(), set()
     while todo:
