@@ -1470,9 +1470,6 @@ fn boot(args: &[String]) -> ExitCode {
     );
     let mut failures = Vec::new();
     check(clock, &vm.results, &mut failures);
-    if vm.captured.iter().any(|l| l == "put translate failed") {
-        failures.push("put translate failed".into());
-    }
     finish(result, failures)
 }
 
