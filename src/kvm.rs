@@ -17,9 +17,13 @@ const KVM_GET_SREGS: u64 = 0x8138_ae83;
 const KVM_SET_SREGS: u64 = 0x4138_ae84;
 const KVM_INTERRUPT: u64 = 0x4004_ae86;
 const KVM_GET_MSRS: u64 = 0xc008_ae88;
-const KVM_SET_MSRS: u64 = 0x4008_ae89;
 const KVM_SET_CPUID2: u64 = 0x4008_ae90;
 const KVM_GET_TSC_KHZ: u64 = 0xaea3;
+const KVM_SET_DEVICE_ATTR: u64 = 0x4018_aee1;
+const KVM_GET_DEVICE_ATTR: u64 = 0x4018_aee2;
+
+const KVM_VCPU_TSC_CTRL: u32 = 0;
+const KVM_VCPU_TSC_OFFSET: u64 = 0;
 
 const EXIT_IO: u32 = 2;
 const EXIT_HLT: u32 = 5;
@@ -165,6 +169,18 @@ struct KvmMsrs1 {
     nmsrs: u32,
     pad: u32,
     entry: KvmMsrEntry,
+}
+
+#[repr(C)]
+struct KvmDeviceAttr {
+    flags: u32,
+    group: u32,
+    attr: u64,
+    addr: u64,
+}
+
+fn next_tsc_offset(offset: u64, cur_tsc: u64, target_tsc: u64) -> u64 {
+    offset.wrapping_add(target_tsc.wrapping_sub(cur_tsc))
 }
 
 #[repr(C)]
@@ -1034,6 +1050,38 @@ impl Kvm {
         None
     }
 
+    fn get_tsc_offset(&self) -> u64 {
+        let mut offset = 0u64;
+        let attr = KvmDeviceAttr {
+            flags: 0,
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET,
+            addr: &mut offset as *mut u64 as u64,
+        };
+        ctl(
+            self.vcpu_fd,
+            KVM_GET_DEVICE_ATTR,
+            &attr as *const KvmDeviceAttr as u64,
+        )
+        .expect("KVM_GET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET");
+        offset
+    }
+
+    fn set_tsc_offset(&self, offset: u64) {
+        let attr = KvmDeviceAttr {
+            flags: 0,
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET,
+            addr: &offset as *const u64 as u64,
+        };
+        ctl(
+            self.vcpu_fd,
+            KVM_SET_DEVICE_ATTR,
+            &attr as *const KvmDeviceAttr as u64,
+        )
+        .expect("KVM_SET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET");
+    }
+
     fn deliver_irq(&mut self) {
         let now = self.guest_counter();
         if self.pit.poll_ch0(now) {
@@ -1186,16 +1234,9 @@ impl Backend for Kvm {
     }
 
     fn set_guest_counter(&mut self, ticks: u64) {
-        let msrs = KvmMsrs1 {
-            nmsrs: 1,
-            pad: 0,
-            entry: KvmMsrEntry {
-                index: MSR_IA32_TSC,
-                reserved: 0,
-                data: ticks,
-            },
-        };
-        ctl(self.vcpu_fd, KVM_SET_MSRS, &msrs as *const KvmMsrs1 as u64).expect("KVM_SET_MSRS");
+        let offset = self.get_tsc_offset();
+        let cur = self.guest_counter();
+        self.set_tsc_offset(next_tsc_offset(offset, cur, ticks));
     }
 
     fn timer_masked(&self) -> bool {
@@ -1432,5 +1473,20 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(pml4_e0, PDPT_ADDR | 0x3);
+    }
+
+    #[test]
+    fn tsc_offset_jump_and_reset() {
+        let host_tsc = 0x1234_5678_9abc_def0u64;
+        let offset = 0u64.wrapping_sub(host_tsc);
+        let cur = host_tsc.wrapping_add(offset);
+        assert_eq!(cur, 0);
+
+        let target = 100_000_000u64;
+        let new_offset = next_tsc_offset(offset, cur, target);
+        assert_eq!(host_tsc.wrapping_add(new_offset), target);
+
+        let reset_offset = next_tsc_offset(new_offset, target, 0);
+        assert_eq!(host_tsc.wrapping_add(reset_offset), 0);
     }
 }

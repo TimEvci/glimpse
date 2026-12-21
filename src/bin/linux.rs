@@ -1331,7 +1331,17 @@ fn print_results(results: &[(u64, u64)]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn unsupported(what: &str) -> ExitCode {
+    eprintln!("{what}: not supported on {}", Platform::ID);
+    ExitCode::from(2)
+}
+
 fn boot(args: &[String]) -> ExitCode {
+    #[cfg(target_arch = "x86_64")]
+    if args[3..].first().map(String::as_str) == Some("--snapshot") {
+        return unsupported("snapshot");
+    }
     let kernel = std::fs::read(&args[0]).expect("read kernel");
     let initrd = std::fs::read(&args[1]).expect("read initrd");
     let clock = parse_clock(&args[2]);
@@ -1668,6 +1678,17 @@ fn finish(result: Result<&'static str, String>, failures: Vec<String>) -> ExitCo
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_arch = "x86_64")]
+    match args.get(1).map(String::as_str) {
+        Some("worlds") => return unsupported("worlds"),
+        Some("layer") => return unsupported("layer"),
+        Some("case") => match args.get(2).map(String::as_str) {
+            Some("trie") => return unsupported("case trie"),
+            Some("run") => return unsupported("case run"),
+            _ => {}
+        },
+        _ => {}
+    }
     match args.get(1).map(String::as_str) {
         Some("boot") if args.len() >= 5 => boot(&args[2..]),
         Some("worlds") if args.len() >= 5 => worlds(&args[2..]),

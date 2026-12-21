@@ -84,21 +84,58 @@ jobs:
 
       - name: Boot x86-64 Linux and verify Clock::Jump sleep
         run: |
+          set -o pipefail
           ls -l /dev/kvm
           sudo chmod 666 /dev/kvm
+          for cmd in "boot a b jump --snapshot /tmp/no" "worlds /tmp/no jump 1" "layer /tmp/a /tmp/b jump" "case run /tmp/no.json" "case trie /tmp/no.json"; do
+            if out=$(./target/release/linux $cmd 2>&1); then
+              echo "FAIL: '$cmd' should fail on kvm-x86_64"
+              exit 1
+            fi
+            echo "$out" | grep -q "not supported on kvm-x86_64"
+          done
           GLIMPSE_RAM_MB=512 GLIMPSE_VM_TIMEOUT_SECS=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000 | tee target/kvm-boot.log
-          grep -q "^bench: boot backend=kvm-x86_64 clock=jump" target/kvm-boot.log
-          grep -q "^stopped: journey done" target/kvm-boot.log
+          python3 -c '
+          import re, sys
+          log = open("target/kvm-boot.log").read()
+          assert "\nstopped: journey done\n" in ("\n" + log), "missing journey done"
+          m = re.search(r"^bench: boot backend=kvm-x86_64 clock=jump ready_ms=([0-9.]+) total_ms=([0-9.]+) exits=(\d+) jumps=(\d+) skipped_s=([0-9.]+)", log, re.M)
+          assert m, "missing bench: boot line"
+          ready_ms, total_ms, skipped_s = float(m.group(1)), float(m.group(2)), float(m.group(5))
+          sleep_host_ms = total_ms - ready_ms
+          print(f"verified: sleep_host_ms={sleep_host_ms:.1f} skipped_s={skipped_s:.3f}")
+          assert sleep_host_ms < 500.0, f"Clock::Jump did not save host time: sleep_host_ms={sleep_host_ms:.1f}"
+          assert 4.0 <= skipped_s < 10.0, f"unexpected skipped_s={skipped_s:.3f} for 5000 ms sleep"
+          '
 
       - name: Determinism check (20 runs)
         run: |
+          set -o pipefail
           pass=0
+          ref_verdict=""
           t_start=$(date +%s%3N)
           for i in $(seq 1 20); do
             out=$(GLIMPSE_RAM_MB=512 GLIMPSE_VM_TIMEOUT_SECS=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000)
-            if ! echo "$out" | grep -q "^stopped: journey done"; then
-              echo "FAIL: run $i did not pass"
-              echo "$out"
+            verdict=$(printf '%s\n' "$out" | python3 -c '
+          import re, sys
+          log = sys.stdin.read()
+          assert "\nstopped: journey done\n" in ("\n" + log), "missing journey done"
+          m = re.search(r"^bench: boot backend=kvm-x86_64 clock=jump ready_ms=([0-9.]+) total_ms=([0-9.]+) exits=(\d+) jumps=(\d+) skipped_s=([0-9.]+)", log, re.M)
+          assert m, "missing bench: boot line"
+          sleep_host_ms = float(m.group(2)) - float(m.group(1))
+          skipped_s = float(m.group(5))
+          assert sleep_host_ms < 500.0, f"sleep_host_ms={sleep_host_ms:.1f}"
+          assert 4.0 <= skipped_s < 10.0, f"skipped_s={skipped_s:.3f}"
+          s = re.search(r"^\s*sleep 5000 ms, guest saw ([0-9.]+) ms", log, re.M)
+          assert s, "missing sleep line"
+          saw = float(s.group(1))
+          assert 5000.0 <= saw < 5001.0, f"guest saw {saw:.3f} ms"
+          print("stopped: journey done")
+          ')
+            if [ -z "$ref_verdict" ]; then
+              ref_verdict="$verdict"
+            elif [ "$verdict" != "$ref_verdict" ]; then
+              echo "FAIL: run $i verdict differed: $verdict != $ref_verdict"
               exit 1
             fi
             pass=$((pass + 1))
