@@ -51,6 +51,24 @@ pub trait Backend: Sized {
     fn timer_masked(&self) -> bool;
     fn set_timer_masked(&mut self, masked: bool);
     fn set_irq(&mut self, level: bool);
+    #[cfg(target_arch = "x86_64")]
+    fn take_console(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn has_pending_irq(&self) -> bool {
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn interrupts_enabled(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn pit_deadline(&self) -> Option<u64> {
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn fire_pit(&mut self, _now: u64) {}
     fn run(&mut self) -> Exit;
     fn complete(&mut self, value: u64);
     /// Destroys the VM and its vCPU so that the process can fork; call `unmap_ram` first.

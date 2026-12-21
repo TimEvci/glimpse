@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 #[path = "../case.rs"]
 mod case;
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[path = "../gic.rs"]
 mod gic;
 #[path = "../json.rs"]
@@ -22,19 +23,24 @@ mod tree;
 #[path = "../trie.rs"]
 mod trie;
 
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 #[path = "../backend.rs"]
 mod backend;
 #[cfg(target_os = "macos")]
 #[path = "../hvf.rs"]
 mod hvf;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../kvm.rs"]
+mod kvm;
 
-use backend::{
-    Backend, Exit, REG_CPSR, REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0,
-    SysRegAccess,
-};
+use backend::{Backend, Exit, REG_CPSR, SysRegAccess};
+#[cfg(target_arch = "aarch64")]
+use backend::{REG_PC, REG_X0, SYS_REG_CNTV_CTL_EL0, SYS_REG_CNTV_CVAL_EL0};
 
 #[cfg(target_os = "macos")]
 type Platform = hvf::Hvf;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type Platform = kvm::Kvm;
 
 mod os {
     use std::ffi::c_void;
@@ -49,6 +55,7 @@ mod os {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> i32;
         pub fn mincore(addr: *const c_void, len: usize, vec: *mut u8) -> i32;
+        #[cfg(target_os = "macos")]
         pub fn clonefile(
             src: *const std::ffi::c_char,
             dst: *const std::ffi::c_char,
@@ -66,6 +73,7 @@ mod os {
         #[cfg(test)]
         pub fn kill(pid: i32, sig: i32) -> i32;
     }
+    #[cfg(target_os = "macos")]
     #[repr(C)]
     #[derive(Default)]
     pub struct StatVfs {
@@ -81,6 +89,23 @@ mod os {
         pub flag: u64,
         pub namemax: u64,
     }
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct StatVfs {
+        pub bsize: u64,
+        pub frsize: u64,
+        pub blocks: u64,
+        pub bfree: u64,
+        pub bavail: u64,
+        pub files: u64,
+        pub ffree: u64,
+        pub favail: u64,
+        pub fsid: u64,
+        pub flag: u64,
+        pub namemax: u64,
+        pub spare: [i32; 6],
+    }
     pub fn free_bytes(dir: &std::path::Path) -> u64 {
         let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
         let mut st = StatVfs::default();
@@ -90,20 +115,35 @@ mod os {
             "statvfs {}",
             dir.display()
         );
-        st.bavail as u64 * st.frsize
+        #[cfg(target_os = "macos")]
+        {
+            st.bavail as u64 * st.frsize
+        }
+        #[cfg(target_os = "linux")]
+        {
+            st.bavail * st.frsize
+        }
     }
     unsafe extern "C" {}
     pub const MINCORE_DIRTY: u8 = 0x4 | 0x20 | 0x40 | 0x80;
+    #[cfg(target_os = "macos")]
     pub fn clone_file(src: &std::path::Path, dst: &std::path::Path) -> bool {
         let c =
             |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
         let (a, b) = (c(src), c(dst));
         unsafe { clonefile(a.as_ptr(), b.as_ptr(), 0) == 0 }
     }
+    #[cfg(not(target_os = "macos"))]
+    pub fn clone_file(src: &std::path::Path, dst: &std::path::Path) -> bool {
+        std::fs::copy(src, dst).is_ok()
+    }
     unsafe extern "C" {}
 }
 
+#[cfg(target_arch = "aarch64")]
 const RAM_BASE: u64 = 0x4000_0000;
+#[cfg(target_arch = "x86_64")]
+const RAM_BASE: u64 = 0;
 static RAM_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 fn ram_size() -> usize {
@@ -122,13 +162,22 @@ fn use_snapshot_ram(dir: &Path) {
         .len() as usize;
     RAM_SIZE.set(len).expect("RAM size set twice");
 }
+#[cfg(target_arch = "aarch64")]
 const INITRD_OFFSET: u64 = 0x0800_0000;
+#[cfg(target_arch = "aarch64")]
 const DTB_OFFSET: u64 = 0x0400_0000;
+#[cfg(target_arch = "aarch64")]
 const GIC_DIST: u64 = 0x0800_0000;
+#[cfg(target_arch = "aarch64")]
 const GIC_REDIST: u64 = 0x080a_0000;
+#[cfg(target_arch = "aarch64")]
 const UART: u64 = 0x0900_0000;
+#[cfg(target_arch = "aarch64")]
 const UART_SIZE: u64 = 0x1000;
+#[cfg(target_arch = "aarch64")]
 const DEV: u64 = 0x0a00_0000;
+#[cfg(target_arch = "x86_64")]
+const DEV: u64 = 0xd000_0000;
 const DEV_SIZE: u64 = 0x1000;
 const DEV_WARP: u64 = 0x48;
 const MAX_WARP_STEP_SECS: u64 = 60;
@@ -140,28 +189,39 @@ const ACTION: u64 = BROWSER | 3;
 const WORLD: u64 = BROWSER | 4;
 const PUT: u64 = BROWSER | 5;
 const TREEHASH: u64 = BROWSER | 6;
+#[cfg(target_arch = "aarch64")]
 const SYS_REG_TTBR0_EL1: u16 = 0xc100;
+#[cfg(target_arch = "aarch64")]
 const SYS_REG_TTBR1_EL1: u16 = 0xc101;
+#[cfg(target_arch = "aarch64")]
 const SYS_REG_TCR_EL1: u16 = 0xc102;
 const FAILED: u64 = u64::MAX - 1;
 const CHUNK: usize = 0x4000;
 const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_PRIVATE: i32 = 0x02;
+#[cfg(target_arch = "aarch64")]
 const CPSR_EL1H_MASKED: u64 = 0x3c5;
 const DEFAULT_VM_TIMEOUT_SECS: u64 = 180;
 
+#[cfg(target_arch = "aarch64")]
 const PSCI_VERSION: u64 = 0x8400_0000;
+#[cfg(target_arch = "aarch64")]
 const PSCI_MIGRATE_INFO_TYPE: u64 = 0x8400_0006;
+#[cfg(target_arch = "aarch64")]
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+#[cfg(target_arch = "aarch64")]
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+#[cfg(target_arch = "aarch64")]
 const PSCI_NOT_SUPPORTED: u64 = (-1i64) as u64;
 
+#[cfg(target_arch = "aarch64")]
 #[derive(Default)]
 struct Fdt {
     structs: Vec<u8>,
     strings: Vec<u8>,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Fdt {
     fn u32(&mut self, v: u32) {
         self.structs.extend_from_slice(&v.to_be_bytes());
@@ -242,6 +302,7 @@ impl Fdt {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn find(hay: &[u8], name: &str) -> Option<usize> {
     let mut i = 0;
     while i < hay.len() {
@@ -254,14 +315,18 @@ fn find(hay: &[u8], name: &str) -> Option<usize> {
     None
 }
 
+#[cfg(target_arch = "aarch64")]
 fn hi(v: u64) -> u32 {
     (v >> 32) as u32
 }
+#[cfg(target_arch = "aarch64")]
 fn lo(v: u64) -> u32 {
     v as u32
 }
 
+#[cfg(target_arch = "aarch64")]
 struct Splitmix(u64);
+#[cfg(target_arch = "aarch64")]
 impl Splitmix {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -272,6 +337,7 @@ impl Splitmix {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn device_tree(bootargs: &str, initrd: (u64, u64), dist: u64, redist: u64, seed: u64) -> Vec<u8> {
     const GIC_PHANDLE: u32 = 1;
     const PPI: u32 = 1;
@@ -407,6 +473,8 @@ struct Vm<B: Backend> {
     inbox_pos: usize,
     fill_len: usize,
     put_files: std::collections::BTreeMap<String, std::collections::BTreeMap<String, tree::Entry>>,
+    #[cfg(target_arch = "x86_64")]
+    unarmed_hlts: u32,
     warp_until: u64,
 }
 
@@ -449,6 +517,8 @@ impl<B: Backend> Vm<B> {
             inbox_pos: 0,
             fill_len: 0,
             put_files: Default::default(),
+            #[cfg(target_arch = "x86_64")]
+            unarmed_hlts: 0,
             warp_until: 0,
         }
     }
@@ -459,6 +529,7 @@ impl<B: Backend> Vm<B> {
     fn set_reg(&mut self, r: u32, v: u64) {
         self.cpu.set_reg(r, v);
     }
+    #[cfg(target_arch = "aarch64")]
     fn sys_reg(&self, r: u16) -> u64 {
         self.cpu
             .sys_reg(r)
@@ -502,6 +573,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn idle(&mut self) {
         self.stats.wfi += 1;
         if self.gic.irq_line() {
@@ -533,6 +605,77 @@ impl<B: Backend> Vm<B> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn idle(&mut self) -> Result<(), String> {
+        self.stats.wfi += 1;
+        if self.cpu.has_pending_irq() {
+            self.unarmed_hlts = 0;
+            return Ok(());
+        }
+        let Some(deadline) = self.cpu.pit_deadline() else {
+            if !self.cpu.interrupts_enabled() {
+                return Err("guest halted with interrupts disabled".into());
+            }
+            self.unarmed_hlts += 1;
+            if self.unarmed_hlts > 1000 {
+                return Err("guest halted with no armed timer".into());
+            }
+            return Ok(());
+        };
+        self.unarmed_hlts = 0;
+        let now = self.guest_now();
+        if deadline <= now {
+            self.cpu.fire_pit(now);
+            return Ok(());
+        }
+        match self.clock {
+            Clock::Jump => {
+                let target = if self.warp_until != 0 {
+                    self.warp_target(now, deadline)
+                } else {
+                    deadline
+                };
+                self.stats.jumps += 1;
+                self.stats.skipped_ticks += target - now;
+                self.set_guest_now(target);
+                self.cpu.fire_pit(target);
+            }
+            Clock::Real => {
+                std::thread::sleep(Duration::from_nanos(
+                    ((deadline - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
+                ));
+                let after = self.guest_now();
+                if after >= deadline {
+                    self.cpu.fire_pit(after);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn console_byte(&mut self, b: u8) {
+        if b == b'\n' {
+            if let Some(rest) = String::from_utf8_lossy(&self.line)
+                .split("glimpse-init: ")
+                .nth(1)
+            {
+                self.captured.push(rest.to_string());
+            }
+            if !self.quiet {
+                let text = String::from_utf8_lossy(&self.line);
+                let host_ms = self.started.elapsed().as_secs_f64() * 1e3;
+                let guest_s = self.guest_now() as f64 / self.freq as f64;
+                println!("host {host_ms:>9.1} ms | guest {guest_s:>11.3} s | {text}");
+                let _ = std::io::stdout().flush();
+            }
+            self.line.clear();
+        } else if b != b'\r' {
+            self.line.push(b);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
     fn uart_write(&mut self, off: u64, value: u64) {
         if off != 0 {
             return;
@@ -558,6 +701,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn uart_read(&self, off: u64) -> u64 {
         match off {
             0x18 => 0x90,
@@ -674,6 +818,7 @@ impl<B: Backend> Vm<B> {
         self.put_files.insert(guest.to_string(), new);
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn guest_u64(&self, pa: u64) -> Option<u64> {
         let off = pa.checked_sub(RAM_BASE)? as usize;
         if off + 8 > ram_size() {
@@ -682,6 +827,7 @@ impl<B: Backend> Vm<B> {
         Some(unsafe { self.ram.add(off).cast::<u64>().read_unaligned() })
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn translate(&self, va: u64) -> Option<u64> {
         let tcr = self.sys_reg(SYS_REG_TCR_EL1);
         let high = va >> 63 == 1;
@@ -725,6 +871,11 @@ impl<B: Backend> Vm<B> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn translate(&self, _va: u64) -> Option<u64> {
+        None
+    }
+
     fn write_guest_va(&mut self, va: u64, data: &[u8]) -> bool {
         let mut done = 0;
         while done < data.len() {
@@ -743,6 +894,7 @@ impl<B: Backend> Vm<B> {
         true
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn mmio(&mut self, addr: u64, size: u64, value: Option<u64>) -> Result<u64, String> {
         let result = if (UART..UART + UART_SIZE).contains(&addr) {
             match value {
@@ -770,6 +922,22 @@ impl<B: Backend> Vm<B> {
             return Err(format!("MMIO at unmapped address 0x{addr:x}"));
         };
         Ok(result)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn mmio(&mut self, addr: u64, _size: u64, value: Option<u64>) -> Result<u64, String> {
+        if (DEV..DEV + DEV_SIZE).contains(&addr) {
+            let result = match value {
+                Some(v) => {
+                    self.dev_write(addr - DEV, v);
+                    0
+                }
+                None => self.dev_read(addr - DEV),
+            };
+            Ok(result)
+        } else {
+            Ok(0)
+        }
     }
 
     fn sysreg(&mut self, r: SysRegAccess, write: Option<u64>) -> u64 {
@@ -800,6 +968,7 @@ impl<B: Backend> Vm<B> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn psci(&mut self) -> Option<&'static str> {
         let f = self.reg(REG_X0);
         let ret = match f {
@@ -810,6 +979,11 @@ impl<B: Backend> Vm<B> {
             _ => PSCI_NOT_SUPPORTED,
         };
         self.set_reg(REG_X0, ret);
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn psci(&mut self) -> Option<&'static str> {
         None
     }
 
@@ -834,6 +1008,10 @@ impl<B: Backend> Vm<B> {
             let exit = self.cpu.run();
             let now = Instant::now();
             let dt = now.saturating_duration_since(t_run).as_secs_f64() * 1e3;
+            #[cfg(target_arch = "x86_64")]
+            for b in self.cpu.take_console() {
+                self.console_byte(b);
+            }
             self.stats.exits += 1;
             if self.ready_at.is_none() {
                 let kind = match &exit {
@@ -854,7 +1032,10 @@ impl<B: Backend> Vm<B> {
                     self.stats.vtimer_exits += 1;
                     self.gic.raise(gic::VTIMER_INTID);
                 }
+                #[cfg(target_arch = "aarch64")]
                 Exit::Idle => self.idle(),
+                #[cfg(target_arch = "x86_64")]
+                Exit::Idle => self.idle()?,
                 Exit::Hypercall => {
                     if let Some(why) = self.psci() {
                         return Ok(why);
@@ -1215,7 +1396,31 @@ fn print_results(results: &[(u64, u64)]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn unsupported(what: &str) -> ExitCode {
+    eprintln!("{what}: not supported on {}", Platform::ID);
+    ExitCode::from(2)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_unsupported_boot_arg(rest: &[String]) -> Option<&'static str> {
+    if rest.iter().any(|a| a == "--snapshot") {
+        return Some("snapshot");
+    }
+    if rest.iter().any(|a| {
+        let name = a.split_once(':').map_or(a.as_str(), |(n, _)| n);
+        name == "put" || name.parse::<u64>() == Ok(PUT)
+    }) {
+        return Some("put");
+    }
+    None
+}
+
 fn boot(args: &[String]) -> ExitCode {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(what) = x86_unsupported_boot_arg(&args[3..]) {
+        return unsupported(what);
+    }
     let kernel = std::fs::read(&args[0]).expect("read kernel");
     let initrd = std::fs::read(&args[1]).expect("read initrd");
     let clock = parse_clock(&args[2]);
@@ -1231,43 +1436,60 @@ fn boot(args: &[String]) -> ExitCode {
         rest = &rest[2..];
     }
     let commands: VecDeque<(u64, String)> = rest.iter().map(|a| parse_cmd(a)).collect();
+    #[cfg(target_arch = "aarch64")]
     let seed = 4417;
 
     let started = Instant::now();
     let ram = unsafe { alloc_zeroed(Layout::from_size_align(ram_size(), CHUNK).unwrap()) };
     let ram_slice = unsafe { std::slice::from_raw_parts_mut(ram, ram_size()) };
-    let text_offset = u64::from_le_bytes(kernel[8..16].try_into().unwrap());
-    let kernel_at = text_offset as usize;
-    ram_slice[kernel_at..kernel_at + kernel.len()].copy_from_slice(&kernel);
-    let initrd_at = INITRD_OFFSET as usize;
-    ram_slice[initrd_at..initrd_at + initrd.len()].copy_from_slice(&initrd);
-    let initrd_range = (
-        RAM_BASE + INITRD_OFFSET,
-        RAM_BASE + INITRD_OFFSET + initrd.len() as u64,
-    );
-    let bootargs = format!(
-        "earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 printk.devkmsg=on rdinit=/init"
-    );
-    let dtb = device_tree(
-        &bootargs,
-        initrd_range,
-        gic::DIST_SIZE,
-        gic::REDIST_SIZE,
-        seed,
-    );
-    let dtb_at = DTB_OFFSET as usize;
-    ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
+
+    #[cfg(target_arch = "aarch64")]
+    let text_offset = {
+        let text_offset = u64::from_le_bytes(kernel[8..16].try_into().unwrap());
+        let kernel_at = text_offset as usize;
+        ram_slice[kernel_at..kernel_at + kernel.len()].copy_from_slice(&kernel);
+        let initrd_at = INITRD_OFFSET as usize;
+        ram_slice[initrd_at..initrd_at + initrd.len()].copy_from_slice(&initrd);
+        let initrd_range = (
+            RAM_BASE + INITRD_OFFSET,
+            RAM_BASE + INITRD_OFFSET + initrd.len() as u64,
+        );
+        let bootargs = format!(
+            "earlycon=pl011,mmio32,0x{UART:x} keep_bootcon loglevel=5 printk.devkmsg=on rdinit=/init"
+        );
+        let dtb = device_tree(
+            &bootargs,
+            initrd_range,
+            gic::DIST_SIZE,
+            gic::REDIST_SIZE,
+            seed,
+        );
+        let dtb_at = DTB_OFFSET as usize;
+        ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
+        text_offset
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let layout = {
+        let bootargs = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 noapic nolapic acpi=off nokaslr lpj=10000000 clocksource=tsc tsc=reliable loglevel=5 printk.devkmsg=on rdinit=/init";
+        kvm::load_bzimage(ram_slice, &kernel, &initrd, bootargs).expect("load_bzimage")
+    };
 
     let mut vm = Vm::<Platform>::new(ram, clock, started);
     vm.commands = commands;
     vm.snapshot_to = snapshot_to;
     vm.snapshot_after = snapshot_after;
-    vm.set_reg(REG_X0, RAM_BASE + DTB_OFFSET);
-    vm.set_reg(1, 0);
-    vm.set_reg(2, 0);
-    vm.set_reg(3, 0);
-    vm.set_reg(REG_PC, RAM_BASE + text_offset);
-    vm.set_reg(REG_CPSR, CPSR_EL1H_MASKED);
+    #[cfg(target_arch = "aarch64")]
+    {
+        vm.set_reg(REG_X0, RAM_BASE + DTB_OFFSET);
+        vm.set_reg(1, 0);
+        vm.set_reg(2, 0);
+        vm.set_reg(3, 0);
+        vm.set_reg(REG_PC, RAM_BASE + text_offset);
+        vm.set_reg(REG_CPSR, CPSR_EL1H_MASKED);
+    }
+    #[cfg(target_arch = "x86_64")]
+    vm.cpu.init_boot(&layout);
 
     let result = vm.run();
     let host = started.elapsed().as_secs_f64() * 1e3;
@@ -1279,6 +1501,15 @@ fn boot(args: &[String]) -> ExitCode {
     let s = &vm.stats;
     println!(
         "boot clock={} ready={ready:.1} ms total={host:.1} ms exits={} jumps={} skipped={:.3} s",
+        if clock == Clock::Jump { "jump" } else { "real" },
+        s.exits,
+        s.jumps,
+        s.skipped_ticks as f64 / vm.freq as f64
+    );
+    #[cfg(target_arch = "x86_64")]
+    println!(
+        "bench: boot backend={} clock={} ready_ms={ready:.1} total_ms={host:.1} exits={} jumps={} skipped_s={:.3}",
+        Platform::ID,
         if clock == Clock::Jump { "jump" } else { "real" },
         s.exits,
         s.jumps,
@@ -1527,6 +1758,17 @@ fn finish(result: Result<&'static str, String>, failures: Vec<String>) -> ExitCo
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_arch = "x86_64")]
+    match args.get(1).map(String::as_str) {
+        Some("worlds") => return unsupported("worlds"),
+        Some("layer") => return unsupported("layer"),
+        Some("case") => match args.get(2).map(String::as_str) {
+            Some("trie") => return unsupported("case trie"),
+            Some("run") => return unsupported("case run"),
+            _ => {}
+        },
+        _ => {}
+    }
     match args.get(1).map(String::as_str) {
         Some("boot") if args.len() >= 5 => boot(&args[2..]),
         Some("worlds") if args.len() >= 5 => worlds(&args[2..]),
@@ -1899,8 +2141,10 @@ mod tests {
         fn set_reg(&mut self, _r: u32, _v: u64) {}
         fn sys_reg(&self, id: u16) -> Option<u64> {
             match id {
-                SYS_REG_CNTV_CTL_EL0 => Some(0b01),
-                SYS_REG_CNTV_CVAL_EL0 => Some(self.counter.saturating_add(self.deadline_delta)),
+                backend::SYS_REG_CNTV_CTL_EL0 => Some(0b01),
+                backend::SYS_REG_CNTV_CVAL_EL0 => {
+                    Some(self.counter.saturating_add(self.deadline_delta))
+                }
                 _ => None,
             }
         }
@@ -1925,11 +2169,25 @@ mod tests {
         }
         fn set_timer_masked(&mut self, _masked: bool) {}
         fn set_irq(&mut self, _level: bool) {}
+        #[cfg(target_arch = "x86_64")]
+        fn pit_deadline(&self) -> Option<u64> {
+            Some(self.counter.saturating_add(self.deadline_delta))
+        }
         fn run(&mut self) -> Exit {
             Exit::Canceled
         }
         fn complete(&mut self, _value: u64) {}
         fn destroy(&mut self) {}
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn step_idle<B: Backend>(vm: &mut Vm<B>) {
+        vm.idle();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn step_idle<B: Backend>(vm: &mut Vm<B>) {
+        vm.idle().expect("idle");
     }
 
     #[test]
@@ -1942,7 +2200,7 @@ mod tests {
         assert_eq!(vm.stats.jumps, 0);
 
         for _ in 0..120 {
-            vm.idle();
+            step_idle(&mut vm);
         }
         let expected_ticks = 7_200 * 24_000_000;
         assert_eq!(vm.guest_now(), start + expected_ticks);
@@ -1950,7 +2208,7 @@ mod tests {
         assert_eq!(vm.stats.skipped_ticks, expected_ticks);
         assert_eq!(vm.warp_until, 0);
 
-        vm.idle();
+        step_idle(&mut vm);
         assert_eq!(vm.guest_now(), start + expected_ticks + 4_800_000);
     }
 
@@ -1959,11 +2217,11 @@ mod tests {
         let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
         let start = vm.guest_now();
         vm.dev_write(DEV_WARP, 7_200_000);
-        vm.idle();
+        step_idle(&mut vm);
         assert_eq!(vm.guest_now(), start + 60 * 24_000_000);
         vm.dev_write(DEV_WARP, 0);
         assert_eq!(vm.warp_until, 0);
-        vm.idle();
+        step_idle(&mut vm);
         assert_eq!(vm.guest_now(), start + 60 * 24_000_000 + 4_800_000);
 
         let mut real = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Real, Instant::now());
@@ -2033,5 +2291,32 @@ mod tests {
         let res = vm.run_with_timeout(Duration::from_millis(20));
         assert_eq!(res, Err("VM run timed out".into()));
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_boot_refuses_snapshot_and_put() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["--snapshot", "/tmp/no"])),
+            Some("snapshot")
+        );
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["put:/tmp /dst"])),
+            Some("put")
+        );
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["5000", "put:/tmp /dst"])),
+            Some("put")
+        );
+        assert_eq!(x86_unsupported_boot_arg(&s(&["put"])), Some("put"));
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["4611686018427387909:/h /g"])),
+            Some("put")
+        );
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["5000", "treehash:/data"])),
+            None
+        );
     }
 }

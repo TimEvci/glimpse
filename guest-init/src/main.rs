@@ -30,7 +30,10 @@ unsafe extern "C" {
 }
 
 const RB_POWER_OFF: i32 = 0x4321fedc_u32 as i32;
+#[cfg(target_arch = "aarch64")]
 const GLIMPSE_DEV: i64 = 0x0a00_0000;
+#[cfg(target_arch = "x86_64")]
+const GLIMPSE_DEV: i64 = 0xd000_0000;
 const PROT_RW: i32 = 0x1 | 0x2;
 const MAP_SHARED: i32 = 0x01;
 const O_SYNC: i32 = 0o4010000;
