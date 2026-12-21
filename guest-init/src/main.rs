@@ -74,6 +74,33 @@ fn os_pipe() -> (i32, i32) {
 
 const PAGE_JS: &str = include_str!("page.js");
 
+fn page_js_esc() -> &'static str {
+    static ESC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ESC.get_or_init(|| json_esc(PAGE_JS))
+}
+
+fn is_missing_glimpse(response: &str) -> bool {
+    response.contains("\"exceptionDetails\"")
+        && response.contains("ReferenceError")
+        && response.contains("__glimpse")
+}
+
+fn drain_cdp_messages(buf: &mut Vec<u8>, mut emit: impl FnMut(String) -> bool) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = buf[pos..].iter().position(|&b| b == 0) {
+        let end = pos + rel;
+        let msg = String::from_utf8_lossy(&buf[pos..end]).into_owned();
+        pos = end + 1;
+        if !emit(msg) {
+            return false;
+        }
+    }
+    if pos > 0 {
+        buf.drain(..pos);
+    }
+    true
+}
+
 fn str_field(json: &str, key: &str) -> Option<String> {
     let at = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
     let mut out = String::new();
@@ -140,6 +167,8 @@ struct Browser {
     cdp_in: mpsc::Receiver<String>,
     next_id: u64,
     session: String,
+    dom_ax_enabled: bool,
+    page_js_ready: bool,
     inflight: std::collections::BTreeMap<String, Request>,
     net_active: Instant,
     offsite: Vec<String>,
@@ -203,12 +232,8 @@ impl Browser {
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
-                while let Some(end) = buf.iter().position(|&b| b == 0) {
-                    let msg = String::from_utf8_lossy(&buf[..end]).into_owned();
-                    buf.drain(..=end);
-                    if tx.send(msg).is_err() {
-                        return;
-                    }
+                if !drain_cdp_messages(&mut buf, |msg| tx.send(msg).is_ok()) {
+                    return;
                 }
             }
         });
@@ -219,6 +244,8 @@ impl Browser {
             cdp_in,
             next_id: 1,
             session: String::new(),
+            dom_ax_enabled: false,
+            page_js_ready: false,
             inflight: Default::default(),
             net_active: Instant::now(),
             offsite: Vec::new(),
@@ -251,9 +278,7 @@ impl Browser {
         )?;
         b.session = field(&attached, "sessionId")?.to_string();
         let session = b.session.clone();
-        for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
-            b.call(Some(&session), domain, "{}")?;
-        }
+        b.call(Some(&session), "Page.enable", "{}")?;
         Some(b)
     }
 
@@ -323,6 +348,7 @@ impl Browser {
                 }
             }
             "Page.frameNavigated" if !m.contains("\"parentId\"") => {
+                self.page_js_ready = false;
                 if let Some(loader) = field(m, "loaderId") {
                     self.inflight.retain(|_, r| r.loader == loader);
                 }
@@ -383,13 +409,33 @@ impl Browser {
     }
 
     fn eval_str(&mut self, expr: &str, gesture: bool) -> Option<String> {
+        while let Ok(m) = self.cdp_in.try_recv() {
+            self.on_event(&m);
+        }
         let session = self.session.clone();
-        let expr = &format!("{PAGE_JS};{expr}");
-        let params = format!(
-            "{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
-            json_esc(expr)
-        );
-        let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+        let escaped = json_esc(expr);
+        let mut r = if self.page_js_ready {
+            let params = format!(
+                "{{\"expression\":\"{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}"
+            );
+            self.call(Some(&session), "Runtime.evaluate", &params)?
+        } else {
+            let params = format!(
+                "{{\"expression\":\"{};{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
+                page_js_esc()
+            );
+            let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+            self.page_js_ready = !r.contains("\"exceptionDetails\"");
+            r
+        };
+        if is_missing_glimpse(&r) {
+            let params = format!(
+                "{{\"expression\":\"{};{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
+                page_js_esc()
+            );
+            r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+            self.page_js_ready = !r.contains("\"exceptionDetails\"");
+        }
         str_field(&r, "value").or_else(|| str_field(&r, "description"))
     }
 
@@ -627,6 +673,12 @@ impl Browser {
             "role" => {
                 let (role, name) = rest.split_once(' ')?;
                 let session = self.session.clone();
+                if !self.dom_ax_enabled {
+                    for domain in ["DOM.enable", "Accessibility.enable"] {
+                        self.call(Some(&session), domain, "{}")?;
+                    }
+                    self.dom_ax_enabled = true;
+                }
                 let doc = self.call(
                     Some(&session),
                     "Runtime.evaluate",
@@ -1563,5 +1615,56 @@ mod tests {
         assert_eq!(max_ts([100, 500], [100, 400]), [100, 500]);
         assert_eq!(max_ts([100, 400], [100, 500]), [100, 500]);
         assert_eq!(max_ts([101, 0], [100, 999_999_999]), [101, 0]);
+    }
+
+    #[test]
+    fn drain_cdp_messages_handles_multiple_and_partial_chunks() {
+        let mut buf = b"first\0second\0part".to_vec();
+        let mut got = Vec::new();
+        assert!(drain_cdp_messages(&mut buf, |m| {
+            got.push(m);
+            true
+        }));
+        assert_eq!(got, vec!["first", "second"]);
+        assert_eq!(buf, b"part");
+
+        buf.extend_from_slice(b"ial\0\0tail");
+        assert!(drain_cdp_messages(&mut buf, |m| {
+            got.push(m);
+            true
+        }));
+        assert_eq!(got, vec!["first", "second", "partial", ""]);
+        assert_eq!(buf, b"tail");
+    }
+
+    #[test]
+    fn drain_cdp_messages_stops_when_receiver_closes() {
+        let mut buf = b"one\0two\0".to_vec();
+        let mut count = 0;
+        assert!(!drain_cdp_messages(&mut buf, |_| {
+            count += 1;
+            false
+        }));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn missing_glimpse_matches_only_glimpse_reference_error() {
+        let missing = r#"{"id":1,"result":{"result":{"type":"object","subtype":"error","className":"ReferenceError","description":"ReferenceError: __glimpse is not defined"},"exceptionDetails":{"exceptionId":1,"text":"Uncaught"}}}"#;
+        let ok =
+            r#"{"id":1,"result":{"result":{"type":"string","value":"ReferenceError: __glimpse"}}}"#;
+        let other = r#"{"id":1,"result":{"result":{"type":"object","subtype":"error","className":"TypeError","description":"TypeError: x is undefined"},"exceptionDetails":{"exceptionId":1,"text":"Uncaught"}}}"#;
+        assert!(is_missing_glimpse(missing));
+        assert!(!is_missing_glimpse(ok));
+        assert!(!is_missing_glimpse(other));
+    }
+
+    #[test]
+    fn page_js_esc_caches_valid_escaped_source() {
+        let a = page_js_esc();
+        let b = page_js_esc();
+        assert!(std::ptr::eq(a, b));
+        assert!(a.contains("window.__glimpse"));
+        assert!(!a.contains('\n'));
     }
 }
