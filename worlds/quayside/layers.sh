@@ -28,7 +28,7 @@ case "$step" in
     ls -la "$CPIO"
     ;;
   base)
-    target/release/linux boot "$KERNEL" "$CPIO" jump --snapshot "$1" --after 3 \
+    GLIMPSE_GUEST_INIT_HASH="$(guest_init_hash)" target/release/linux boot "$KERNEL" "$CPIO" jump --snapshot "$1" --after 3 \
       launch:about:blank "act:viewport 1280 800" "act:media prefers-reduced-motion=reduce prefers-color-scheme=light"
     ;;
   svc)

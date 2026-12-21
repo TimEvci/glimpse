@@ -9,6 +9,7 @@ const FRAME_CDP: u8 = 0;
 const FRAME_HTTP_REQ: u8 = 1;
 const FRAME_HTTP_RESP: u8 = 2;
 const FRAME_RESET: u8 = 3;
+pub const CDP_READY: u64 = 0x4344_5031;
 pub const CDP_EOF: u64 = u64::MAX;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -500,7 +501,7 @@ fn handle_cdp_conn(bridge: Arc<Bridge>, port: u16, stream: TcpStream) {
         (
             "200 OK",
             format!(
-                "{{\"Browser\":\"Chrome/159.0.0.0\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"HeadlessChrome/159.0.0.0\",\"V8-Version\":\"159.0.0\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\"}}"
+                "{{\"Browser\":\"Chrome/159.0.0.0\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"HeadlessChrome/159.0.0.0\",\"V8-Version\":\"15.9.0\",\"WebKit-Version\":\"537.36\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/glimpse\"}}"
             ),
         )
     } else if method == "GET" && (clean_path == "/json" || clean_path == "/json/list") {

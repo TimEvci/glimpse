@@ -106,6 +106,10 @@ glimpse_musl_target() {
   printf '%s-unknown-linux-musl\n' "$(glimpse_arch)"
 }
 
+guest_init_hash() {
+  python3 -I -c 'import hashlib, pathlib; h = hashlib.sha256(); [h.update(p.name.encode() + b"\0" + p.read_bytes()) for p in sorted(pathlib.Path("guest-init/src").iterdir()) if p.is_file()]; print("sha256:" + h.hexdigest())'
+}
+
 require_kernel() {
   kernel_path=$1
   if [ ! -f "$kernel_path" ] || [ ! -r "$kernel_path" ]; then

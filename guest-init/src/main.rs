@@ -44,6 +44,7 @@ const WORLD: u64 = BROWSER | 4;
 const PUT: u64 = BROWSER | 5;
 const TREEHASH: u64 = BROWSER | 6;
 const CDP: u64 = BROWSER | 7;
+const CDP_READY: u64 = 0x4344_5031;
 const CDP_EOF: u64 = u64::MAX;
 const FRAME_CDP: u8 = 0;
 const FRAME_HTTP_REQ: u8 = 1;
@@ -1104,6 +1105,8 @@ impl Browser {
     #[cold]
     #[inline(never)]
     fn bridge_cdp(&mut self, kmsg: &mut File) -> bool {
+        let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+        unsafe { dev.add(10).write_volatile(CDP_READY) };
         self.next_id = self.next_id.max(1_000_000_000);
         if !self.session.is_empty() {
             let session = std::mem::take(&mut self.session);
@@ -1115,7 +1118,6 @@ impl Browser {
             );
         }
         while self.cdp_in.try_recv().is_ok() {}
-        let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
         let (http_tx, http_rx) = mpsc::channel::<Vec<u8>>();
         let mut rx_buf: Vec<u8> = Vec::new();
         let mut sessions: Vec<String> = Vec::new();

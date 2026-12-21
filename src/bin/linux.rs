@@ -417,6 +417,8 @@ struct CdpState {
     bridge: std::sync::Arc<cdp::Bridge>,
     tx_len: usize,
     guest_ready: bool,
+    stop_on_ready: bool,
+    handshake_deadline: u64,
 }
 
 trait CdpHook {
@@ -520,11 +522,41 @@ impl<B: Backend> Vm<B> {
         let armed = ctl & 0b11 == 0b01;
         let deadline = self.sys_reg(SYS_REG_CNTV_CVAL_EL0);
         let now = self.guest_now();
-        if !cdp.guest_ready && armed && deadline > now && deadline - now > self.freq * 3600 {
-            return Err(
-                "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
-                    .into(),
-            );
+        if !cdp.guest_ready {
+            if now >= cdp.handshake_deadline {
+                return Err(
+                    "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
+                        .into(),
+                );
+            }
+            if armed && deadline > now {
+                let target = deadline.min(cdp.handshake_deadline);
+                if self.clock == Clock::Jump {
+                    self.stats.jumps += 1;
+                    self.stats.skipped_ticks += target - now;
+                    self.set_guest_now(target);
+                    if target >= cdp.handshake_deadline {
+                        return Err(
+                            "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
+                                .into(),
+                        );
+                    }
+                } else {
+                    let d = Duration::from_nanos(
+                        ((target - now) as u128 * 1_000_000_000 / self.freq as u128) as u64,
+                    );
+                    std::thread::sleep(d);
+                    if self.guest_now() >= cdp.handshake_deadline {
+                        return Err(
+                            "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
+                                .into(),
+                        );
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Ok(());
         }
         match cdp.bridge.idle_action(self.clock == Clock::Jump) {
             cdp::IdleAction::Park => {
@@ -754,10 +786,11 @@ impl<B: Backend> Vm<B> {
     #[inline(never)]
     fn mmio_cdp(&mut self, off: u64, value: Option<u64>, cdp: &mut CdpState) -> u64 {
         match (off, value) {
-            (0x50, None) => {
+            (0x50, Some(v)) if v == cdp::CDP_READY => {
                 cdp.guest_ready = true;
-                cdp.bridge.peek_host_len()
+                0
             }
+            (0x50, None) => cdp.bridge.peek_host_len(),
             (0x58, Some(v)) => {
                 if let Some(frame) = cdp.bridge.pop_host_frame()
                     && !self.write_guest_va(v, &frame)
@@ -1046,6 +1079,13 @@ impl<B: Backend> Vm<B> {
                         return Ok("paused");
                     }
                     self.cpu.complete(v);
+                    if C::ACTIVE
+                        && cdp
+                            .as_ref()
+                            .is_some_and(|c| c.stop_on_ready && c.guest_ready)
+                    {
+                        return Ok("cdp ready");
+                    }
                     if self.done {
                         return Ok("journey done");
                     }
@@ -1171,8 +1211,24 @@ impl<B: Backend> Vm<B> {
         }
         let table: Vec<u8> = hashes.iter().flat_map(|h| h.to_le_bytes()).collect();
         std::fs::write(dir.join("hashes.bin"), table).expect("hashes.bin");
-        std::fs::write(dir.join("world.txt"), format!("sha256:{}\n", world.hex()))
-            .expect("world.txt");
+        let mut world_txt = format!("sha256:{}\n", world.hex());
+        let guest_init_hash = std::env::var("GLIMPSE_GUEST_INIT_HASH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.parent.as_deref().and_then(|p| {
+                    std::fs::read_to_string(p.join("world.txt"))
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .find_map(|l| l.strip_prefix("guest-init:").map(str::to_string))
+                        })
+                })
+            });
+        if let Some(h) = guest_init_hash {
+            world_txt.push_str(&format!("guest-init:{h}\n"));
+        }
+        std::fs::write(dir.join("world.txt"), world_txt).expect("world.txt");
         std::fs::write(dir.join("state.bin"), bytes).expect("state.bin");
         std::fs::write(dir.join("backend.txt"), format!("{}\n", B::ID)).expect("backend.txt");
         tree::save_manifests(&dir.join("files.tsv"), &self.put_files);
@@ -1754,6 +1810,32 @@ fn cdp_cmd(args: &[String]) -> ExitCode {
     vm.put_files = tree::load_manifests(&dir.join("files.tsv"));
 
     let bridge = cdp::Bridge::new(wait_cap, idle_timeout);
+    let guest_start = vm.guest_now();
+    let mut cdp_state = CdpState {
+        bridge: std::sync::Arc::clone(&bridge),
+        tx_len: 0,
+        guest_ready: false,
+        stop_on_ready: true,
+        handshake_deadline: guest_start.saturating_add(vm.freq.saturating_mul(2)),
+    };
+    vm.commands.push_back((CDP, String::new()));
+    let handshake = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
+    if !cdp_state.guest_ready {
+        let msg = match handshake {
+            Err(e) => e,
+            Ok(_) => {
+                "snapshot guest-init does not support CDP (rebuild snapshot with current guest-init)"
+                    .into()
+            }
+        };
+        eprintln!("FAIL: {msg}");
+        return ExitCode::from(2);
+    }
+    if let Err(e) = handshake {
+        eprintln!("FAIL: {e}");
+        return ExitCode::FAILURE;
+    }
+
     let cdp_port =
         cdp::start_server(std::sync::Arc::clone(&bridge), port).expect("bind CDP server");
     let cdp_url = format!("http://127.0.0.1:{cdp_port}");
@@ -1799,13 +1881,7 @@ fn cdp_cmd(args: &[String]) -> ExitCode {
         })
     });
 
-    let mut cdp_state = CdpState {
-        bridge: std::sync::Arc::clone(&bridge),
-        tx_len: 0,
-        guest_ready: false,
-    };
-    vm.commands.push_back((CDP, String::new()));
-    let guest_start = vm.guest_now();
+    cdp_state.stop_on_ready = false;
     let result = vm.run_cdp(wait_cap, &mut cdp_state);
     bridge.shutdown();
     let wall = started.elapsed().as_secs_f64();
@@ -1975,6 +2051,9 @@ fn world_hash(path: &str, c: &case::Case) -> Result<String, (String, ExitCode)> 
     check_backend(&dir);
     let hash = std::fs::read_to_string(dir.join("world.txt"))
         .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or("")
         .trim()
         .to_string();
     if hash.is_empty() {
@@ -2390,6 +2469,7 @@ mod tests {
         tx_len: usize,
         resets: usize,
         replies: usize,
+        ready_sent: bool,
     }
 
     impl Backend for CdpMmioBackend {
@@ -2404,6 +2484,7 @@ mod tests {
                 tx_len: 0,
                 resets: 0,
                 replies: 0,
+                ready_sent: false,
             }
         }
         fn map_ram(&mut self, host: *mut u8, _guest: u64, _size: usize) {
@@ -2446,6 +2527,13 @@ mod tests {
         fn set_timer_masked(&mut self, _masked: bool) {}
         fn set_irq(&mut self, _level: bool) {}
         fn run(&mut self) -> Exit {
+            if !self.ready_sent {
+                return Exit::Mmio {
+                    addr: DEV + 0x50,
+                    size: 8,
+                    write: Some(cdp::CDP_READY),
+                };
+            }
             match self.step {
                 0 => Exit::Mmio {
                     addr: DEV + 0x50,
@@ -2480,6 +2568,10 @@ mod tests {
             }
         }
         fn complete(&mut self, value: u64) {
+            if !self.ready_sent {
+                self.ready_sent = true;
+                return;
+            }
             match self.step {
                 0 => {
                     if value == cdp::CDP_EOF {
@@ -2595,6 +2687,8 @@ mod tests {
             bridge: std::sync::Arc::clone(&bridge),
             tx_len: 0,
             guest_ready: false,
+            stop_on_ready: false,
+            handshake_deadline: vm.freq * 2,
         };
         let res = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
         client.join().unwrap();
@@ -2604,12 +2698,20 @@ mod tests {
         assert!(vm.cpu.resets >= 1);
     }
 
-    struct PreCdpGuestBackend;
+    struct PreCdpGuestBackend {
+        guest_ticks: u64,
+        cval: u64,
+        idle_exits: usize,
+    }
 
     impl Backend for PreCdpGuestBackend {
         const ID: &'static str = "pre-cdp-test";
         fn new() -> Self {
-            PreCdpGuestBackend
+            PreCdpGuestBackend {
+                guest_ticks: 0,
+                cval: 24_000_000,
+                idle_exits: 0,
+            }
         }
         fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
         fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
@@ -2620,7 +2722,7 @@ mod tests {
         fn sys_reg(&self, id: u16) -> Option<u64> {
             match id {
                 SYS_REG_CNTV_CTL_EL0 => Some(1),
-                SYS_REG_CNTV_CVAL_EL0 => Some(24_000_000 * 7200),
+                SYS_REG_CNTV_CVAL_EL0 => Some(self.cval),
                 _ => None,
             }
         }
@@ -2635,15 +2737,19 @@ mod tests {
             24_000_000
         }
         fn guest_counter(&self) -> u64 {
-            0
+            self.guest_ticks
         }
-        fn set_guest_counter(&mut self, _ticks: u64) {}
+        fn set_guest_counter(&mut self, ticks: u64) {
+            self.guest_ticks = ticks;
+        }
         fn timer_masked(&self) -> bool {
             false
         }
         fn set_timer_masked(&mut self, _masked: bool) {}
         fn set_irq(&mut self, _level: bool) {}
         fn run(&mut self) -> Exit {
+            self.idle_exits += 1;
+            self.cval = self.guest_ticks + 24_000_000;
             Exit::Idle
         }
         fn complete(&mut self, _value: u64) {}
@@ -2659,6 +2765,8 @@ mod tests {
             bridge,
             tx_len: 0,
             guest_ready: false,
+            stop_on_ready: true,
+            handshake_deadline: vm.freq * 2,
         };
         let res = vm.run_cdp(Duration::from_secs(5), &mut cdp_state);
         assert!(
@@ -2667,6 +2775,7 @@ mod tests {
             "expected pre-CDP snapshot error, got {res:?}"
         );
         assert!(!cdp_state.guest_ready);
+        assert!(vm.cpu.idle_exits <= 3);
     }
 
     #[test]

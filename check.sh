@@ -64,8 +64,9 @@ set -e
 echo "snapshot refuses to write when the disk is nearly full"
 CDP_SNAP="${GLIMPSE_CDP_SNAPSHOT:-}"
 if [ -z "$CDP_SNAP" ]; then
+  WANT_GUEST_INIT="guest-init:$(guest_init_hash)"
   for d in target/qs-anon-pr* target/qs-anon; do
-    if [ -f "$d/world.txt" ] && [ "$d/world.txt" -nt guest-init/src/main.rs ]; then
+    if [ -f "$d/world.txt" ] && grep -qx "$WANT_GUEST_INIT" "$d/world.txt"; then
       CDP_SNAP="$d"
       break
     fi
@@ -73,5 +74,7 @@ if [ -z "$CDP_SNAP" ]; then
 fi
 if [ -n "$CDP_SNAP" ] && [ -f "$CDP_SNAP/world.txt" ]; then
   python3 -I tools/cdp_check.py "$CDP_SNAP"
+else
+  echo "cdp_check: skipped (no warm Quayside snapshot matching current guest-init)"
 fi
 

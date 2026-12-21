@@ -139,7 +139,9 @@ def check_connect_over_cdp(base):
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     app_dir = os.path.join(repo_root, "worlds", "quayside", "app")
     if not os.path.isdir(os.path.join(app_dir, "node_modules", "@playwright", "test")):
-        return
+        raise RuntimeError(
+            f"@playwright/test not found in {os.path.join(app_dir, 'node_modules')}"
+        )
     script = (
         'import { chromium } from "@playwright/test";'
         "const b = await chromium.connectOverCDP(process.env.GLIMPSE_CDP_URL);"
@@ -188,7 +190,11 @@ def run_client():
             products.append(product)
             targets = cdp_call(sock, buf, attempt * 10 + 2, "Target.getTargets", events=events)
             pages = [t for t in targets.get("targetInfos", []) if t.get("type") == "page"]
-            if attempt == 1 and pages:
+            if attempt == 1:
+                if not pages:
+                    raise RuntimeError(
+                        f"Target.getTargets returned no page target: {targets!r}"
+                    )
                 att = cdp_call(
                     sock,
                     buf,
@@ -197,18 +203,19 @@ def run_client():
                     {"targetId": pages[0]["targetId"], "flatten": True},
                 )
                 conn1_sid = att.get("sessionId")
-                if conn1_sid:
-                    cdp_call(sock, buf, attempt * 10 + 4, "Runtime.enable", session_id=conn1_sid)
-                    cdp_call(
-                        sock,
-                        buf,
-                        attempt * 10 + 5,
-                        "Runtime.evaluate",
-                        {
-                            "expression": 'for (let i = 1; i <= 12; i++) setTimeout(() => console.log("cdp-check-" + i), i * 80);'
-                        },
-                        session_id=conn1_sid,
-                    )
+                if not conn1_sid:
+                    raise RuntimeError(f"Target.attachToTarget returned no sessionId: {att!r}")
+                cdp_call(sock, buf, attempt * 10 + 4, "Runtime.enable", session_id=conn1_sid)
+                cdp_call(
+                    sock,
+                    buf,
+                    attempt * 10 + 5,
+                    "Runtime.evaluate",
+                    {
+                        "expression": 'for (let i = 1; i <= 12; i++) setTimeout(() => console.log("cdp-check-" + i), i * 80);'
+                    },
+                    session_id=conn1_sid,
+                )
                 time.sleep(0.2)
             elif attempt == 2:
                 collect_events(sock, buf, 0.5, conn2_events)
@@ -218,12 +225,11 @@ def run_client():
 
     if products[0] != products[1]:
         raise RuntimeError(f"product mismatch across reconnects: {products!r}")
-    if conn1_sid:
-        leaked = [e for e in conn2_events if e.get("sessionId") == conn1_sid]
-        if leaked:
-            raise RuntimeError(
-                f"received {len(leaked)} event(s) for connection 1 session {conn1_sid}: {leaked[0]}"
-            )
+    leaked = [e for e in conn2_events if e.get("sessionId") == conn1_sid]
+    if leaked:
+        raise RuntimeError(
+            f"received {len(leaked)} event(s) for connection 1 session {conn1_sid}: {leaked[0]}"
+        )
     check_connect_over_cdp(base)
     print(f"cdp_check: 2 connections ok, product={products[0]}")
 
@@ -265,4 +271,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as e:
+        sys.stderr.write(f"FAIL: {e}\n")
+        sys.exit(1)
