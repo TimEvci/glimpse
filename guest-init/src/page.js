@@ -244,11 +244,15 @@
   let mutations = 0;
   let lastMutation = -Infinity;
   let popupUrl = "";
-  new MutationObserver((list) => {
-    mutations += list.length;
-    lastMutation = performance.now();
-  }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  let observing = false;
   async function quiet() {
+    if (!observing) {
+      observing = true;
+      new MutationObserver((list) => {
+        mutations += list.length;
+        lastMutation = performance.now();
+      }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    }
     const startMutations = mutations;
     const startHref = location.href;
     const idle = await new Promise((r) => {
