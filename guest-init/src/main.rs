@@ -787,12 +787,11 @@ impl Browser {
                 let ms: u64 = rest.parse().ok()?;
                 if ms >= WARP_MIN_MS {
                     set_warp(ms);
-                }
-                let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
-                if ms >= WARP_MIN_MS {
+                    let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
                     set_warp(0);
+                    return ok;
                 }
-                ok
+                self.advance_wait(kmsg, Duration::from_millis(ms))
             }
             "activate" => {
                 let (times, rest) = rest.split_once(' ')?;
@@ -1507,6 +1506,8 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cold]
+#[inline(never)]
 fn set_warp(ms: u64) {
     let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
     if !dev.is_null() {
