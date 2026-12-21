@@ -25,7 +25,6 @@ unsafe extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
-    fn clock_gettime(clock: i32, ts: *mut [i64; 2]) -> i32;
     fn clock_settime(clock: i32, ts: *const [i64; 2]) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
 }
@@ -47,8 +46,6 @@ const TREEHASH: u64 = BROWSER | 6;
 const INBOX: usize = 16 << 20;
 const DEV_WARP_WORD: usize = 9;
 const WARP_MIN_MS: u64 = 10_000;
-const MAX_WARP_STEP_MS: u64 = 300_000;
-const POST_WARP_MS: u64 = 50;
 const SETTLE_MS: u64 = 2000;
 const BROWSER_SETTLE_MS: u64 = 2000;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -788,11 +785,14 @@ impl Browser {
             }
             "advance" => {
                 let ms: u64 = rest.parse().ok()?;
-                if ms >= WARP_MIN_MS && warp_clock(ms) {
-                    self.advance_wait(kmsg, Duration::from_millis(POST_WARP_MS))
-                } else {
-                    self.advance_wait(kmsg, Duration::from_millis(ms))
+                if ms >= WARP_MIN_MS {
+                    set_warp(ms);
                 }
+                let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
+                if ms >= WARP_MIN_MS {
+                    set_warp(0);
+                }
+                ok
             }
             "activate" => {
                 let (times, rest) = rest.split_once(' ')?;
@@ -1507,62 +1507,11 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn disable_soft_watchdog() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = std::fs::write("/proc/sys/kernel/soft_watchdog", "0");
-        let _ = std::fs::write("/proc/sys/kernel/watchdog", "0");
-    });
-}
-
-fn add_ms(ts: [i64; 2], ms: u64) -> [i64; 2] {
-    let add_sec = i64::try_from(ms / 1_000).unwrap_or(i64::MAX);
-    let add_nsec = ((ms % 1_000) * 1_000_000) as i64;
-    let mut sec = ts[0].saturating_add(add_sec);
-    let mut nsec = ts[1] + add_nsec;
-    if nsec >= 1_000_000_000 {
-        sec = sec.saturating_add(1);
-        nsec -= 1_000_000_000;
-    }
-    [sec, nsec]
-}
-
-fn max_ts(a: [i64; 2], b: [i64; 2]) -> [i64; 2] {
-    if a[0] > b[0] || (a[0] == b[0] && a[1] >= b[1]) {
-        a
-    } else {
-        b
-    }
-}
-
-fn warp_clock(ms: u64) -> bool {
+fn set_warp(ms: u64) {
     let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
-    if dev.is_null() {
-        return false;
+    if !dev.is_null() {
+        unsafe { dev.add(DEV_WARP_WORD).write_volatile(ms) };
     }
-    if unsafe { dev.add(DEV_WARP_WORD).read_volatile() } == 0 {
-        return false;
-    }
-    let mut rt_target = [0i64; 2];
-    if unsafe { clock_gettime(0, &mut rt_target) } != 0 {
-        return false;
-    }
-    disable_soft_watchdog();
-    let mut left = ms;
-    while left > 0 {
-        let step = left.min(MAX_WARP_STEP_MS);
-        left -= step;
-        rt_target = add_ms(rt_target, step);
-        unsafe { dev.add(DEV_WARP_WORD).write_volatile(step) };
-        let mut rt_now = [0i64; 2];
-        let target = if unsafe { clock_gettime(0, &mut rt_now) } == 0 {
-            max_ts(rt_now, rt_target)
-        } else {
-            rt_target
-        };
-        unsafe { clock_settime(0, &target) };
-    }
-    true
 }
 
 fn send_blob(bytes: &[u8]) {
@@ -1745,20 +1694,6 @@ mod tests {
         assert!(!ok);
         assert!(t0.elapsed() < Duration::from_millis(400));
         let _ = handle.join();
-    }
-
-    #[test]
-    fn add_ms_carries_nanoseconds() {
-        assert_eq!(add_ms([100, 500_000_000], 750), [101, 250_000_000]);
-        assert_eq!(add_ms([100, 0], 7_200_000), [7_300, 0]);
-        assert_eq!(add_ms([100, 999_000_000], 1), [101, 0]);
-    }
-
-    #[test]
-    fn max_ts_never_moves_backward() {
-        assert_eq!(max_ts([100, 500], [100, 400]), [100, 500]);
-        assert_eq!(max_ts([100, 400], [100, 500]), [100, 500]);
-        assert_eq!(max_ts([101, 0], [100, 999_999_999]), [101, 0]);
     }
 
     #[test]

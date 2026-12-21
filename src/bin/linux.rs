@@ -131,6 +131,7 @@ const UART_SIZE: u64 = 0x1000;
 const DEV: u64 = 0x0a00_0000;
 const DEV_SIZE: u64 = 0x1000;
 const DEV_WARP: u64 = 0x48;
+const MAX_WARP_STEP_SECS: u64 = 60;
 const DONE: u64 = u64::MAX;
 const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
@@ -406,6 +407,7 @@ struct Vm<B: Backend> {
     inbox_pos: usize,
     fill_len: usize,
     put_files: std::collections::BTreeMap<String, std::collections::BTreeMap<String, tree::Entry>>,
+    warp_until: Option<u64>,
 }
 
 impl<B: Backend> Vm<B> {
@@ -447,6 +449,7 @@ impl<B: Backend> Vm<B> {
             inbox_pos: 0,
             fill_len: 0,
             put_files: Default::default(),
+            warp_until: None,
         }
     }
 
@@ -482,9 +485,25 @@ impl<B: Backend> Vm<B> {
         }
         match self.clock {
             Clock::Jump => {
+                let mut target = deadline;
+                if let Some(warp_until) = self.warp_until {
+                    if now >= warp_until {
+                        self.warp_until = None;
+                    } else {
+                        let step_cap =
+                            now.saturating_add(self.freq.saturating_mul(MAX_WARP_STEP_SECS));
+                        let warp_target = warp_until.min(step_cap);
+                        if warp_target > target {
+                            target = warp_target;
+                        }
+                        if target >= warp_until {
+                            self.warp_until = None;
+                        }
+                    }
+                }
                 self.stats.jumps += 1;
-                self.stats.skipped_ticks += deadline - now;
-                self.set_guest_now(deadline);
+                self.stats.skipped_ticks = self.stats.skipped_ticks.saturating_add(target - now);
+                self.set_guest_now(target);
             }
             Clock::Real => {
                 std::thread::sleep(Duration::from_nanos(
@@ -598,14 +617,12 @@ impl<B: Backend> Vm<B> {
             }
             0x40 => self.fill_len = v as usize,
             DEV_WARP => {
-                if self.clock == Clock::Jump && v > 0 {
+                if v == 0 {
+                    self.warp_until = None;
+                } else if self.clock == Clock::Jump {
                     let ticks =
                         u64::try_from((v as u128 * self.freq as u128) / 1_000).unwrap_or(u64::MAX);
-                    if ticks > 0 {
-                        self.stats.jumps += 1;
-                        self.stats.skipped_ticks = self.stats.skipped_ticks.saturating_add(ticks);
-                        self.set_guest_now(self.guest_now().saturating_add(ticks));
-                    }
+                    self.warp_until = (ticks > 0).then(|| self.guest_now().saturating_add(ticks));
                 }
             }
             0x20 => {
@@ -1852,6 +1869,7 @@ mod tests {
     struct FakeBackend {
         freq: u64,
         counter: u64,
+        deadline_delta: u64,
     }
 
     impl Backend for FakeBackend {
@@ -1860,6 +1878,7 @@ mod tests {
             Self {
                 freq: 24_000_000,
                 counter: 1_000_000,
+                deadline_delta: 4_800_000,
             }
         }
         fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
@@ -1868,8 +1887,12 @@ mod tests {
             0
         }
         fn set_reg(&mut self, _r: u32, _v: u64) {}
-        fn sys_reg(&self, _id: u16) -> Option<u64> {
-            None
+        fn sys_reg(&self, id: u16) -> Option<u64> {
+            match id {
+                SYS_REG_CNTV_CTL_EL0 => Some(0b01),
+                SYS_REG_CNTV_CVAL_EL0 => Some(self.counter.saturating_add(self.deadline_delta)),
+                _ => None,
+            }
         }
         fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
             false
@@ -1900,35 +1923,46 @@ mod tests {
     }
 
     #[test]
-    fn clock_warp_advances_counter_and_stats_in_jump_mode() {
+    fn clock_warp_advances_in_idle_steps_in_jump_mode() {
         let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
         assert_eq!(vm.dev_read(DEV_WARP), 1);
         let start = vm.guest_now();
 
-        vm.dev_write(DEV_WARP, 0);
+        vm.dev_write(DEV_WARP, 7_200_000);
         assert_eq!(vm.guest_now(), start);
         assert_eq!(vm.stats.jumps, 0);
-        assert_eq!(vm.stats.skipped_ticks, 0);
 
-        for _ in 0..24 {
-            vm.dev_write(DEV_WARP, 300_000);
+        for _ in 0..120 {
+            vm.idle();
         }
         let expected_ticks = 7_200 * 24_000_000;
         assert_eq!(vm.guest_now(), start + expected_ticks);
-        assert_eq!(vm.stats.jumps, 24);
+        assert_eq!(vm.stats.jumps, 120);
         assert_eq!(vm.stats.skipped_ticks, expected_ticks);
+        assert!(vm.warp_until.is_none());
+
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + expected_ticks + 4_800_000);
     }
 
     #[test]
-    fn clock_warp_is_noop_in_real_mode() {
-        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Real, Instant::now());
-        assert_eq!(vm.dev_read(DEV_WARP), 0);
+    fn clock_warp_cancel_and_real_mode_are_safe() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
         let start = vm.guest_now();
+        vm.dev_write(DEV_WARP, 7_200_000);
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + 60 * 24_000_000);
+        vm.dev_write(DEV_WARP, 0);
+        assert!(vm.warp_until.is_none());
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + 60 * 24_000_000 + 4_800_000);
 
-        vm.dev_write(DEV_WARP, 300_000);
-        assert_eq!(vm.guest_now(), start);
-        assert_eq!(vm.stats.jumps, 0);
-        assert_eq!(vm.stats.skipped_ticks, 0);
+        let mut real = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Real, Instant::now());
+        assert_eq!(real.dev_read(DEV_WARP), 0);
+        let real_start = real.guest_now();
+        real.dev_write(DEV_WARP, 7_200_000);
+        assert!(real.warp_until.is_none());
+        assert_eq!(real.guest_now(), real_start);
     }
 
     struct StallBackend;
