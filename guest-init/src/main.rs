@@ -1783,8 +1783,6 @@ mod tests {
                     true
                 });
                 if responses.len() == 0 {
-                    // Drain any remaining requests sent after responses are exhausted
-                    // without blocking forever: closing cdp_tx signals EOF to call().
                     break;
                 }
             }
