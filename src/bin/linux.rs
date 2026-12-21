@@ -608,7 +608,7 @@ impl<B: Backend> Vm<B> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
     fn console_byte(&mut self, b: u8) {
         if b == b'\n' {
             if let Some(rest) = String::from_utf8_lossy(&self.line)
@@ -635,7 +635,25 @@ impl<B: Backend> Vm<B> {
         if off != 0 {
             return;
         }
-        self.console_byte(value as u8);
+        let b = value as u8;
+        if b == b'\n' {
+            if let Some(rest) = String::from_utf8_lossy(&self.line)
+                .split("glimpse-init: ")
+                .nth(1)
+            {
+                self.captured.push(rest.to_string());
+            }
+            if !self.quiet {
+                let text = String::from_utf8_lossy(&self.line);
+                let host_ms = self.started.elapsed().as_secs_f64() * 1e3;
+                let guest_s = self.guest_now() as f64 / self.freq as f64;
+                println!("host {host_ms:>9.1} ms | guest {guest_s:>11.3} s | {text}");
+                let _ = std::io::stdout().flush();
+            }
+            self.line.clear();
+        } else if b != b'\r' {
+            self.line.push(b);
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1342,7 +1360,10 @@ fn x86_unsupported_boot_arg(rest: &[String]) -> Option<&'static str> {
     if rest.iter().any(|a| a == "--snapshot") {
         return Some("snapshot");
     }
-    if rest.iter().any(|a| a == "put" || a.starts_with("put:")) {
+    if rest.iter().any(|a| {
+        let name = a.split_once(':').map_or(a.as_str(), |(n, _)| n);
+        name == "put" || name.parse::<u64>() == Ok(PUT)
+    }) {
         return Some("put");
     }
     None
@@ -1368,14 +1389,15 @@ fn boot(args: &[String]) -> ExitCode {
         rest = &rest[2..];
     }
     let commands: VecDeque<(u64, String)> = rest.iter().map(|a| parse_cmd(a)).collect();
+    #[cfg(target_arch = "aarch64")]
+    let seed = 4417;
 
     let started = Instant::now();
     let ram = unsafe { alloc_zeroed(Layout::from_size_align(ram_size(), CHUNK).unwrap()) };
     let ram_slice = unsafe { std::slice::from_raw_parts_mut(ram, ram_size()) };
 
     #[cfg(target_arch = "aarch64")]
-    let mut vm = {
-        let seed = 4417;
+    let text_offset = {
         let text_offset = u64::from_le_bytes(kernel[8..16].try_into().unwrap());
         let kernel_at = text_offset as usize;
         ram_slice[kernel_at..kernel_at + kernel.len()].copy_from_slice(&kernel);
@@ -1397,30 +1419,30 @@ fn boot(args: &[String]) -> ExitCode {
         );
         let dtb_at = DTB_OFFSET as usize;
         ram_slice[dtb_at..dtb_at + dtb.len()].copy_from_slice(&dtb);
+        text_offset
+    };
 
-        let mut vm = Vm::<Platform>::new(ram, clock, started);
+    #[cfg(target_arch = "x86_64")]
+    let layout = {
+        let bootargs = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 noapic nolapic acpi=off nokaslr lpj=10000000 clocksource=tsc tsc=reliable loglevel=5 printk.devkmsg=on rdinit=/init";
+        kvm::load_bzimage(ram_slice, &kernel, &initrd, bootargs).expect("load_bzimage")
+    };
+
+    let mut vm = Vm::<Platform>::new(ram, clock, started);
+    vm.commands = commands;
+    vm.snapshot_to = snapshot_to;
+    vm.snapshot_after = snapshot_after;
+    #[cfg(target_arch = "aarch64")]
+    {
         vm.set_reg(REG_X0, RAM_BASE + DTB_OFFSET);
         vm.set_reg(1, 0);
         vm.set_reg(2, 0);
         vm.set_reg(3, 0);
         vm.set_reg(REG_PC, RAM_BASE + text_offset);
         vm.set_reg(REG_CPSR, CPSR_EL1H_MASKED);
-        vm
-    };
-
+    }
     #[cfg(target_arch = "x86_64")]
-    let mut vm = {
-        let bootargs = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8 noapic nolapic acpi=off nokaslr lpj=10000000 clocksource=tsc tsc=reliable loglevel=5 printk.devkmsg=on rdinit=/init";
-        let layout =
-            kvm::load_bzimage(ram_slice, &kernel, &initrd, bootargs).expect("load_bzimage");
-        let mut vm = Vm::<Platform>::new(ram, clock, started);
-        vm.cpu.init_boot(&layout);
-        vm
-    };
-
-    vm.commands = commands;
-    vm.snapshot_to = snapshot_to;
-    vm.snapshot_after = snapshot_after;
+    vm.cpu.init_boot(&layout);
 
     let result = vm.run();
     let host = started.elapsed().as_secs_f64() * 1e3;
@@ -1448,6 +1470,9 @@ fn boot(args: &[String]) -> ExitCode {
     );
     let mut failures = Vec::new();
     check(clock, &vm.results, &mut failures);
+    if vm.captured.iter().any(|l| l == "put translate failed") {
+        failures.push("put translate failed".into());
+    }
     finish(result, failures)
 }
 
@@ -2118,6 +2143,10 @@ mod tests {
             Some("put")
         );
         assert_eq!(x86_unsupported_boot_arg(&s(&["put"])), Some("put"));
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["4611686018427387909:/h /g"])),
+            Some("put")
+        );
         assert_eq!(
             x86_unsupported_boot_arg(&s(&["5000", "treehash:/data"])),
             None

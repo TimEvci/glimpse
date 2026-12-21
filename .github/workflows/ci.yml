@@ -146,7 +146,7 @@ jobs:
           set -o pipefail
           ls -l /dev/kvm
           sudo chmod 666 /dev/kvm
-          for cmd in "boot a b jump --snapshot /tmp/no" "boot a b jump put:/tmp" "worlds /tmp/no jump 1" "layer /tmp/a /tmp/b jump" "case run /tmp/no.json" "case trie /tmp/no.json"; do
+          for cmd in "boot a b jump --snapshot /tmp/no" "boot a b jump put:/tmp" "boot a b jump 4611686018427387909:/tmp" "worlds /tmp/no jump 1" "layer /tmp/a /tmp/b jump" "case run /tmp/no.json" "case trie /tmp/no.json"; do
             if out=$(./target/release/linux $cmd 2>&1); then
               echo "FAIL: '$cmd' should fail on kvm-x86_64"
               exit 1
@@ -170,13 +170,15 @@ jobs:
       - name: Determinism check (20 runs)
         run: |
           set -o pipefail
+          host_hash=$(./target/release/linux treehash guest | awk '{print $2}')
+          test -n "$host_hash"
           pass=0
           ref_verdict=""
           t_start=$(date +%s%3N)
           for i in $(seq 1 20); do
             out=$(GLIMPSE_RAM_MB=512 GLIMPSE_VM_TIMEOUT_SECS=20 timeout 30 ./target/release/linux boot .cache/bzImage .cache/initrd-x86_64.cpio jump 5000 treehash:/data)
-            verdict=$(printf '%s\n' "$out" | python3 -c '
-          import re, sys
+            verdict=$(printf '%s\n' "$out" | HOST_HASH="$host_hash" python3 -c '
+          import os, re, sys
           log = sys.stdin.read()
           assert "\nstopped: journey done\n" in ("\n" + log), "missing journey done"
           m = re.search(r"^bench: boot backend=kvm-x86_64 clock=jump ready_ms=([0-9.]+) total_ms=([0-9.]+) exits=(\d+) jumps=(\d+) skipped_s=([0-9.]+)", log, re.M)
@@ -192,6 +194,8 @@ jobs:
           h = re.search(r"treehash /data ([0-9a-f]{16}) in ", log)
           assert h, "missing treehash /data line"
           assert h.group(1) != "cbf29ce484222325", "empty treehash for /data"
+          want = os.environ["HOST_HASH"]
+          assert h.group(1) == want, f"guest treehash {h.group(1)} != host {want}"
           print(f"treehash:/data={h.group(1)}")
           ')
             if [ -z "$ref_verdict" ]; then

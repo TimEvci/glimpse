@@ -21,6 +21,7 @@ const KVM_SET_CPUID2: u64 = 0x4008_ae90;
 const KVM_GET_TSC_KHZ: u64 = 0xaea3;
 const KVM_SET_DEVICE_ATTR: u64 = 0x4018_aee1;
 const KVM_GET_DEVICE_ATTR: u64 = 0x4018_aee2;
+const KVM_HAS_DEVICE_ATTR: u64 = 0x4018_aee3;
 
 const KVM_VCPU_TSC_CTRL: u32 = 0;
 const KVM_VCPU_TSC_OFFSET: u64 = 0;
@@ -1114,6 +1115,27 @@ impl Backend for Kvm {
         let vm_fd = ctl(kvm_fd, KVM_CREATE_VM, 0).expect("KVM_CREATE_VM");
         let _ = ctl(vm_fd, KVM_SET_TSS_ADDR, 0xfffb_d000);
         let vcpu_fd = ctl(vm_fd, KVM_CREATE_VCPU, 0).expect("KVM_CREATE_VCPU");
+        let tsc_attr = KvmDeviceAttr {
+            flags: 0,
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET,
+            addr: 0,
+        };
+        if ctl(
+            vcpu_fd,
+            KVM_HAS_DEVICE_ATTR,
+            &tsc_attr as *const KvmDeviceAttr as u64,
+        )
+        .is_err()
+        {
+            eprintln!("kvm-x86_64: KVM_VCPU_TSC_OFFSET not supported (requires Linux >= 5.16)");
+            unsafe {
+                close(vcpu_fd);
+                close(vm_fd);
+                close(kvm_fd);
+            }
+            std::process::exit(2);
+        }
         let run_size =
             ctl(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0).expect("KVM_GET_VCPU_MMAP_SIZE") as usize;
         let run = unsafe { mmap(std::ptr::null_mut(), run_size, 3, 1, vcpu_fd, 0) };
