@@ -27,8 +27,8 @@ jobs:
             exit 1
           fi
 
-      - name: Install aarch64-unknown-linux-musl target
-        run: rustup target add aarch64-unknown-linux-musl
+      - name: Install musl targets
+        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
 
       - name: Check probes/kvm
         working-directory: probes/kvm
@@ -42,7 +42,66 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy -- -D warnings
-          cargo build --release
+          cargo clippy --target x86_64-unknown-linux-musl -- -D warnings
+          cargo build --release --target aarch64-unknown-linux-musl
+          t0=$(date +%s%3N)
+          cargo build --release --target x86_64-unknown-linux-musl
+          t1=$(date +%s%3N)
+          echo "bench: guest_init_x86_64_ms=$((t1 - t0))"
+          file target/x86_64-unknown-linux-musl/release/guest-init
+
+      - name: Cache x86_64 guest kernel and Alpine artifacts
+        id: guest-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/glimpse/alpine/x86_64
+            ~/.cache/glimpse/kernel/x86_64
+          key: guest-x86_64-v1-${{ hashFiles('tools/alpine_rootfs.py', 'rootfs.sh') }}
+          restore-keys: |
+            guest-x86_64-v1-
+
+      - name: Assemble x86_64 guest artifacts
+        env:
+          CACHE_HIT: ${{ steps.guest-cache.outputs.cache-hit }}
+        run: |
+          set -eu
+          t_start=$(date +%s%3N)
+          ALPINE_DIR="$HOME/.cache/glimpse/alpine"
+          ROOTFS="$ALPINE_DIR/x86_64/rootfs"
+          KERNEL="$HOME/.cache/glimpse/kernel/x86_64/linux"
+
+          t0=$(date +%s%3N)
+          if [ ! -s "$KERNEL" ]; then
+            mkdir -p "$(dirname "$KERNEL")"
+            curl -fsSL -o "$KERNEL.part" https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux
+            mv "$KERNEL.part" "$KERNEL"
+          fi
+          t1=$(date +%s%3N)
+          kernel_ms=$((t1 - t0))
+
+          t0=$(date +%s%3N)
+          if [ ! -d "$ROOTFS/usr/lib/chromium" ]; then
+            ALPINE_DIR="$ALPINE_DIR" ROOTFS="$ROOTFS" GLIMPSE_ARCH=x86_64 sh rootfs.sh
+          fi
+          t1=$(date +%s%3N)
+          rootfs_ms=$((t1 - t0))
+
+          mkdir -p target
+          t0=$(date +%s%3N)
+          python3 -I tools/mkinitrd.py \
+            guest-init/target/x86_64-unknown-linux-musl/release/guest-init \
+            target/initrd-x86_64.cpio \
+            --rootfs "$ROOTFS" \
+            --file journey.html=guest/journey.html \
+            --file pay.html=guest/pay.html
+          t1=$(date +%s%3N)
+          initrd_ms=$((t1 - t0))
+          total_ms=$((t1 - t_start))
+          initrd_bytes=$(wc -c < target/initrd-x86_64.cpio | tr -d ' ')
+          test -s "$KERNEL"
+          test -s target/initrd-x86_64.cpio
+          echo "bench: kernel_x86_64_ms=${kernel_ms} rootfs_x86_64_ms=${rootfs_ms} initrd_x86_64_ms=${initrd_ms} total_ms=${total_ms} initrd_bytes=${initrd_bytes} cache_hit=${CACHE_HIT:-false}"
 
   kvm-x86_64:
     runs-on: ubuntu-latest
