@@ -42,7 +42,7 @@ def one(f):
 if a.runner == "process":
     t0 = time.time()
     with ThreadPoolExecutor(a.jobs) as pool:
-        results = list(pool.map(one, sorted(run, key=lambda f: -sum(x.get("ms", 0) for x in json.load(open(f)).get("actions", []) if x.get("do") == "advance"))))
+        results = list(pool.map(one, sorted(run, key=lambda f: -sum(x.get("ms", 0) for x in json.load(open(f)).get("actions", []) if x.get("do") in ("advance", "warp")))))
     failed = 0
     for f, code, secs, errors in results:
         failed += code != 0
