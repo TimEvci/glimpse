@@ -236,10 +236,14 @@
     }
   }
   let mutations = 0;
-  new MutationObserver((list) => {
-    mutations += list.length;
-  }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  let observing = false;
   async function quiet() {
+    if (!observing) {
+      observing = true;
+      new MutationObserver((list) => {
+        mutations += list.length;
+      }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    }
     const idle = await new Promise((r) => {
       const t = setTimeout(() => r(false), 1000);
       requestIdleCallback(() => {
