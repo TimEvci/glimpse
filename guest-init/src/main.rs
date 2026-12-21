@@ -1047,6 +1047,8 @@ impl Browser {
         self.wait_console(kmsg, "DONE")
     }
 
+    #[cold]
+    #[inline(never)]
     fn bridge_cdp(&mut self, kmsg: &mut File) -> bool {
         if !self.session.is_empty() {
             let session = std::mem::take(&mut self.session);
@@ -1134,6 +1136,8 @@ impl Browser {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn send_host_frame(dev: *mut u64, frame: &[u8]) {
     unsafe {
         dev.add(11).write_volatile(frame.len() as u64);
@@ -1141,6 +1145,8 @@ fn send_host_frame(dev: *mut u64, frame: &[u8]) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn send_cdp_to_host(dev: *mut u64, msg: &str) {
     let mut frame = Vec::with_capacity(1 + msg.len());
     frame.push(FRAME_CDP);
@@ -1148,6 +1154,8 @@ fn send_cdp_to_host(dev: *mut u64, msg: &str) {
     send_host_frame(dev, &frame);
 }
 
+#[cold]
+#[inline(never)]
 fn proxy_local_http(port: u16, req: &[u8]) -> Vec<u8> {
     let fallback =
         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
