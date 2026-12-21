@@ -1,0 +1,54 @@
+{
+  "case": "payment confirmation toast auto-dismisses during a 10 s advance",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/inv_0010"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-ready",
+      "is": "true"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "data-live",
+      "is": "ready"
+    },
+    {
+      "do": "activate",
+      "target": {
+        "role": "button",
+        "name_prefix": "Pay "
+      }
+    },
+    {
+      "do": "advance",
+      "ms": 10000
+    },
+    {
+      "expect": "visible",
+      "target": {
+        "attr": "data-payment-state",
+        "is": "paid"
+      }
+    },
+    {
+      "expect": "count",
+      "target": {
+        "text": "Invoice INV-0010 paid"
+      },
+      "is": 0
+    }
+  ]
+}

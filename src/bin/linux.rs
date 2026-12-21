@@ -132,6 +132,8 @@ const UART: u64 = 0x0900_0000;
 const UART_SIZE: u64 = 0x1000;
 const DEV: u64 = 0x0a00_0000;
 const DEV_SIZE: u64 = 0x1000;
+const DEV_WARP: u64 = 0x48;
+const MAX_WARP_STEP_SECS: u64 = 60;
 const DONE: u64 = u64::MAX;
 const BROWSER: u64 = 1 << 62;
 const LAUNCH: u64 = BROWSER | 1;
@@ -408,6 +410,7 @@ struct Vm<B: Backend> {
     inbox_pos: usize,
     fill_len: usize,
     put_files: std::collections::BTreeMap<String, std::collections::BTreeMap<String, tree::Entry>>,
+    warp_until: u64,
 }
 
 struct CdpState {
@@ -481,6 +484,7 @@ impl<B: Backend> Vm<B> {
             inbox_pos: 0,
             fill_len: 0,
             put_files: Default::default(),
+            warp_until: 0,
         }
     }
 
@@ -565,6 +569,37 @@ impl<B: Backend> Vm<B> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn warp_target(&mut self, now: u64, deadline: u64) -> u64 {
+        let warp_until = self.warp_until;
+        if now >= warp_until {
+            self.warp_until = 0;
+            return deadline;
+        }
+        let step_cap = now.saturating_add(self.freq.saturating_mul(MAX_WARP_STEP_SECS));
+        let target = deadline.max(warp_until.min(step_cap));
+        if target >= warp_until {
+            self.warp_until = 0;
+        }
+        target
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_warp(&mut self, ms: u64) {
+        if ms == 0 {
+            self.warp_until = 0;
+        } else if self.clock == Clock::Jump {
+            let ticks = u64::try_from((ms as u128 * self.freq as u128) / 1_000).unwrap_or(u64::MAX);
+            self.warp_until = if ticks > 0 {
+                self.guest_now().saturating_add(ticks)
+            } else {
+                0
+            };
+        }
+    }
+
     fn idle(&mut self) {
         self.stats.wfi += 1;
         if self.gic.irq_line() {
@@ -579,9 +614,14 @@ impl<B: Backend> Vm<B> {
         }
         match self.clock {
             Clock::Jump => {
+                let target = if self.warp_until != 0 {
+                    self.warp_target(now, deadline)
+                } else {
+                    deadline
+                };
                 self.stats.jumps += 1;
-                self.stats.skipped_ticks += deadline - now;
-                self.set_guest_now(deadline);
+                self.stats.skipped_ticks += target - now;
+                self.set_guest_now(target);
             }
             Clock::Real => {
                 std::thread::sleep(Duration::from_nanos(
@@ -691,6 +731,7 @@ impl<B: Backend> Vm<B> {
                 }
             }
             0x40 => self.fill_len = v as usize,
+            DEV_WARP => self.arm_warp(v),
             0x20 => {
                 self.blob.clear();
                 self.blob_len = v as usize;
@@ -713,11 +754,11 @@ impl<B: Backend> Vm<B> {
     #[inline(never)]
     fn mmio_cdp(&mut self, off: u64, value: Option<u64>, cdp: &mut CdpState) -> u64 {
         match (off, value) {
-            (0x48, None) => {
+            (0x50, None) => {
                 cdp.guest_ready = true;
                 cdp.bridge.peek_host_len()
             }
-            (0x50, Some(v)) => {
+            (0x58, Some(v)) => {
                 if let Some(frame) = cdp.bridge.pop_host_frame()
                     && !self.write_guest_va(v, &frame)
                 {
@@ -725,11 +766,11 @@ impl<B: Backend> Vm<B> {
                 }
                 0
             }
-            (0x58, Some(v)) => {
+            (0x60, Some(v)) => {
                 cdp.tx_len = v as usize;
                 0
             }
-            (0x60, Some(v)) => {
+            (0x68, Some(v)) => {
                 let len = std::mem::replace(&mut cdp.tx_len, 0);
                 if let Some(frame) = self.read_guest_va(v, len) {
                     cdp.bridge.on_guest_frame(frame);
@@ -996,7 +1037,7 @@ impl<B: Backend> Vm<B> {
                     self.cpu.complete(v);
                 }
                 Exit::Mmio { addr, size, write } => {
-                    let v = if C::ACTIVE && (DEV + 0x48..=DEV + 0x60).contains(&addr) {
+                    let v = if C::ACTIVE && (DEV + 0x50..=DEV + 0x68).contains(&addr) {
                         self.mmio_cdp(addr - DEV, write, cdp.as_mut().unwrap())
                     } else {
                         self.mmio(addr, size, write)?
@@ -1056,6 +1097,7 @@ impl<B: Backend> Vm<B> {
         let tail = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2;
         self.cpu.set_timer_masked(v[tail] != 0);
         self.set_guest_now(v[tail + 1]);
+        self.warp_until = 0;
         rejected
     }
 
@@ -2180,6 +2222,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    struct FakeBackend {
+        freq: u64,
+        counter: u64,
+        deadline_delta: u64,
+    }
+
+    impl Backend for FakeBackend {
+        const ID: &'static str = "fake";
+        fn new() -> Self {
+            Self {
+                freq: 24_000_000,
+                counter: 1_000_000,
+                deadline_delta: 4_800_000,
+            }
+        }
+        fn map_ram(&mut self, _host: *mut u8, _guest: u64, _size: usize) {}
+        fn unmap_ram(&mut self, _guest: u64, _size: usize) {}
+        fn reg(&self, _r: u32) -> u64 {
+            0
+        }
+        fn set_reg(&mut self, _r: u32, _v: u64) {}
+        fn sys_reg(&self, id: u16) -> Option<u64> {
+            match id {
+                SYS_REG_CNTV_CTL_EL0 => Some(0b01),
+                SYS_REG_CNTV_CVAL_EL0 => Some(self.counter.saturating_add(self.deadline_delta)),
+                _ => None,
+            }
+        }
+        fn set_sys_reg(&mut self, _id: u16, _v: u64) -> bool {
+            false
+        }
+        fn simd(&self, _r: u32) -> u128 {
+            0
+        }
+        fn set_simd(&mut self, _r: u32, _q: u128) {}
+        fn counter_freq(&self) -> u64 {
+            self.freq
+        }
+        fn guest_counter(&self) -> u64 {
+            self.counter
+        }
+        fn set_guest_counter(&mut self, ticks: u64) {
+            self.counter = ticks;
+        }
+        fn timer_masked(&self) -> bool {
+            false
+        }
+        fn set_timer_masked(&mut self, _masked: bool) {}
+        fn set_irq(&mut self, _level: bool) {}
+        fn run(&mut self) -> Exit {
+            Exit::Canceled
+        }
+        fn complete(&mut self, _value: u64) {}
+        fn destroy(&mut self) {}
+    }
+
+    #[test]
+    fn clock_warp_advances_in_idle_steps_in_jump_mode() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let start = vm.guest_now();
+
+        vm.dev_write(DEV_WARP, 7_200_000);
+        assert_eq!(vm.guest_now(), start);
+        assert_eq!(vm.stats.jumps, 0);
+
+        for _ in 0..120 {
+            vm.idle();
+        }
+        let expected_ticks = 7_200 * 24_000_000;
+        assert_eq!(vm.guest_now(), start + expected_ticks);
+        assert_eq!(vm.stats.jumps, 120);
+        assert_eq!(vm.stats.skipped_ticks, expected_ticks);
+        assert_eq!(vm.warp_until, 0);
+
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + expected_ticks + 4_800_000);
+    }
+
+    #[test]
+    fn clock_warp_cancel_and_real_mode_are_safe() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let start = vm.guest_now();
+        vm.dev_write(DEV_WARP, 7_200_000);
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + 60 * 24_000_000);
+        vm.dev_write(DEV_WARP, 0);
+        assert_eq!(vm.warp_until, 0);
+        vm.idle();
+        assert_eq!(vm.guest_now(), start + 60 * 24_000_000 + 4_800_000);
+
+        let mut real = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Real, Instant::now());
+        let real_start = real.guest_now();
+        real.dev_write(DEV_WARP, 7_200_000);
+        assert_eq!(real.warp_until, 0);
+        assert_eq!(real.guest_now(), real_start);
+    }
+
+    #[test]
+    fn set_cpu_state_clears_armed_clock_warp() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let saved = vm.cpu_state();
+        vm.dev_write(DEV_WARP, 7_200_000);
+        assert_ne!(vm.warp_until, 0);
+        vm.set_cpu_state(&saved);
+        assert_eq!(vm.warp_until, 0);
+    }
+
     struct StallBackend;
 
     impl Backend for StallBackend {
@@ -2299,22 +2448,22 @@ mod tests {
         fn run(&mut self) -> Exit {
             match self.step {
                 0 => Exit::Mmio {
-                    addr: DEV + 0x48,
+                    addr: DEV + 0x50,
                     size: 8,
                     write: None,
                 },
                 1 => Exit::Mmio {
-                    addr: DEV + 0x50,
+                    addr: DEV + 0x58,
                     size: 8,
                     write: Some(0x0000),
                 },
                 2 => Exit::Mmio {
-                    addr: DEV + 0x58,
+                    addr: DEV + 0x60,
                     size: 8,
                     write: Some(self.tx_len as u64),
                 },
                 3 => Exit::Mmio {
-                    addr: DEV + 0x60,
+                    addr: DEV + 0x68,
                     size: 8,
                     write: Some(0x1000),
                 },
