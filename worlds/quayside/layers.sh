@@ -37,8 +37,12 @@ case "$step" in
     from="$1"
     to="$2"
     shift 2
-    target/release/linux layer "$from" "$to" jump \
-      "put:$APP/$DIST/standalone /app" "put:$APP/$DIST/static /app/$DIST/static" "put:$APP/public /app/public" "$@"
+    if [ -d "$APP/public" ]; then
+      set -- "put:$APP/$DIST/standalone /app" "put:$APP/$DIST/static /app/$DIST/static" "put:$APP/public /app/public" "$@"
+    else
+      set -- "put:$APP/$DIST/standalone /app" "put:$APP/$DIST/static /app/$DIST/static" "$@"
+    fi
+    target/release/linux layer "$from" "$to" jump "$@"
     ;;
   app)
     from="$1"
@@ -63,7 +67,9 @@ case "$step" in
     target/release/linux layer "$from" "$to" jump "$@" "act:navigate about:blank"
     ;;
 esac
-case "$step" in
-  base) python3 -I tools/gc.py target --keep "$1" ;;
-  svc | code | app | user) python3 -I tools/gc.py target --keep "$to" ;;
-esac
+if [ -z "${SKIP_GC:-}" ]; then
+  case "$step" in
+    base) python3 -I tools/gc.py target --keep "$1" ;;
+    svc | code | app | user) python3 -I tools/gc.py target --keep "$to" ;;
+  esac
+fi
