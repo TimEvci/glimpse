@@ -1063,7 +1063,7 @@ impl Kvm {
             KVM_GET_DEVICE_ATTR,
             &attr as *const KvmDeviceAttr as u64,
         )
-        .expect("KVM_GET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET");
+        .expect("KVM_GET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET failed (requires Linux >= 5.16)");
         offset
     }
 
@@ -1079,7 +1079,7 @@ impl Kvm {
             KVM_SET_DEVICE_ATTR,
             &attr as *const KvmDeviceAttr as u64,
         )
-        .expect("KVM_SET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET");
+        .expect("KVM_SET_DEVICE_ATTR KVM_VCPU_TSC_OFFSET failed (requires Linux >= 5.16)");
     }
 
     fn deliver_irq(&mut self) {

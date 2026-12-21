@@ -1337,10 +1337,21 @@ fn unsupported(what: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn x86_unsupported_boot_arg(rest: &[String]) -> Option<&'static str> {
+    if rest.iter().any(|a| a == "--snapshot") {
+        return Some("snapshot");
+    }
+    if rest.iter().any(|a| a == "put" || a.starts_with("put:")) {
+        return Some("put");
+    }
+    None
+}
+
 fn boot(args: &[String]) -> ExitCode {
     #[cfg(target_arch = "x86_64")]
-    if args[3..].first().map(String::as_str) == Some("--snapshot") {
-        return unsupported("snapshot");
+    if let Some(what) = x86_unsupported_boot_arg(&args[3..]) {
+        return unsupported(what);
     }
     let kernel = std::fs::read(&args[0]).expect("read kernel");
     let initrd = std::fs::read(&args[1]).expect("read initrd");
@@ -2088,5 +2099,28 @@ mod tests {
         let res = vm.run_with_timeout(Duration::from_millis(20));
         assert_eq!(res, Err("VM run timed out".into()));
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_boot_refuses_snapshot_and_put() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["--snapshot", "/tmp/no"])),
+            Some("snapshot")
+        );
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["put:/tmp /dst"])),
+            Some("put")
+        );
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["5000", "put:/tmp /dst"])),
+            Some("put")
+        );
+        assert_eq!(x86_unsupported_boot_arg(&s(&["put"])), Some("put"));
+        assert_eq!(
+            x86_unsupported_boot_arg(&s(&["5000", "treehash:/data"])),
+            None
+        );
     }
 }
