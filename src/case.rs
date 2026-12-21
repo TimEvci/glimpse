@@ -170,7 +170,7 @@ fn distance(a: &str, b: &str) -> usize {
 fn unknown(at: &str, what: &str, got: &str, known: &[&str]) -> String {
     let alias = match got {
         "click" | "clik" | "tap" | "press" if known.contains(&"activate") => Some("activate"),
-        "fill" | "input" if known.contains(&"type") => Some("type"),
+        "input" if known.contains(&"type") => Some("type"),
         "wait" | "sleep" if known.contains(&"advance") => Some("advance"),
         "goto" | "open" if known.contains(&"navigate") => Some("navigate"),
         _ => None,
@@ -233,6 +233,70 @@ fn need_num(at: &str, v: &Json, key: &str, errors: &mut Vec<String>) -> Option<f
     }
 }
 
+fn opt_str<'a>(at: &str, v: &'a Json, key: &str, errors: &mut Vec<String>) -> Option<&'a str> {
+    match v.get(key) {
+        Some(Json::Str(s)) => Some(s),
+        Some(_) => {
+            errors.push(format!("{at}.{key}: must be a string"));
+            None
+        }
+        None => None,
+    }
+}
+
+fn need_nonempty_str<'a>(
+    at: &str,
+    v: &'a Json,
+    key: &str,
+    errors: &mut Vec<String>,
+) -> Option<&'a str> {
+    let s = need_str(at, v, key, errors)?;
+    if s.is_empty() {
+        errors.push(format!("{at}.{key}: must be a non-empty string"));
+        return None;
+    }
+    Some(s)
+}
+
+fn is_nonneg_int(n: f64) -> bool {
+    n.is_finite() && n >= 0.0 && n.fract() == 0.0
+}
+
+fn need_nonneg_int(at: &str, v: &Json, key: &str, errors: &mut Vec<String>) {
+    match v.get(key) {
+        Some(Json::Num(n)) if is_nonneg_int(*n) => {}
+        Some(_) => errors.push(format!("{at}.{key}: must be a non-negative integer")),
+        None => errors.push(format!("{at}: missing \"{key}\"")),
+    }
+}
+
+fn opt_nonneg_int(at: &str, v: &Json, key: &str, errors: &mut Vec<String>) {
+    match v.get(key) {
+        Some(Json::Num(n)) if is_nonneg_int(*n) => {}
+        Some(_) => errors.push(format!("{at}.{key}: must be a non-negative integer")),
+        None => {}
+    }
+}
+
+fn exactly_one(at: &str, v: &Json, keys: &[&str], errors: &mut Vec<String>) {
+    let present: Vec<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| v.get(k).is_some())
+        .collect();
+    if present.len() != 1 {
+        errors.push(format!(
+            "{at}: needs exactly one of {}; got {}",
+            keys.join(", "),
+            if present.is_empty() {
+                "none".into()
+            } else {
+                present.join(", ")
+            }
+        ));
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -289,15 +353,12 @@ fn target(at: &str, v: Option<&Json>, errors: &mut Vec<String>) -> Option<Target
         return None;
     };
     let at = format!("{at}.target");
-    if t.keys()
-        .iter()
-        .any(|k| !["verify", "role", "name"].contains(k))
-        || (t.get("role").is_none() && t.get("verify").is_none())
-    {
-        return query(&at, t, errors).then(|| Target::Query(t.canonical()));
-    }
-    check_keys(&at, t, &["verify", "role", "name"], errors);
-    if let Some(id) = t.get("verify").and_then(Json::str) {
+    let keys = t.keys();
+    if keys.len() == 1 && keys[0] == "verify" {
+        let Some(id) = t.get("verify").and_then(Json::str) else {
+            errors.push(format!("{at}.verify: must be a string"));
+            return None;
+        };
         if !valid_id(id) {
             errors.push(format!(
                 "{at}.verify: \"{id}\" may only use letters, digits, '.', '-' and '_'"
@@ -306,16 +367,20 @@ fn target(at: &str, v: Option<&Json>, errors: &mut Vec<String>) -> Option<Target
         }
         return Some(Target::Verify(id.to_string()));
     }
-    match (
-        t.get("role").and_then(Json::str),
-        t.get("name").and_then(Json::str),
-    ) {
-        (Some(role), Some(name)) => Some(Target::Role(role.to_string(), name.to_string())),
-        _ => {
-            errors.push(format!("{at}: needs {{\"verify\": id}} or {{\"role\": r, \"name\": n}}; CSS selectors are not allowed"));
-            None
+    if keys.len() == 2 && t.get("role").is_some() && t.get("name").is_some() {
+        let role = t.get("role").and_then(Json::str);
+        let name = t.get("name").and_then(Json::str);
+        if role.is_none() {
+            errors.push(format!("{at}.role: must be a string"));
         }
+        if name.is_none() {
+            errors.push(format!("{at}.name: must be a string"));
+        }
+        return role
+            .zip(name)
+            .map(|(role, name)| Target::Role(role.to_string(), name.to_string()));
     }
+    query(&at, t, errors).then(|| Target::Query(t.canonical()))
 }
 
 fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
@@ -344,15 +409,59 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
             if keys.contains(&"target") {
                 target(&at, a.get("target"), errors);
             }
+            match kind {
+                "url" => {
+                    exactly_one(&at, a, &["glob", "regex"], errors);
+                    opt_str(&at, a, "glob", errors);
+                    opt_str(&at, a, "regex", errors);
+                }
+                "count" => {
+                    need_nonneg_int(&at, a, "is", errors);
+                }
+                "text" => {
+                    exactly_one(&at, a, &["is", "contains"], errors);
+                    opt_str(&at, a, "is", errors);
+                    opt_str(&at, a, "contains", errors);
+                }
+                "value" => {
+                    need_str(&at, a, "is", errors);
+                }
+                "attr" => {
+                    need_nonempty_str(&at, a, "name", errors);
+                    exactly_one(&at, a, &["is", "has_word"], errors);
+                    opt_str(&at, a, "is", errors);
+                    opt_str(&at, a, "has_word", errors);
+                }
+                "list" => {
+                    need_nonempty_str(&at, a, "attr", errors);
+                    exactly_one(&at, a, &["is", "first"], errors);
+                    if let Some(is_val) = a.get("is")
+                        && is_val.arr().is_none()
+                    {
+                        errors.push(format!("{at}.is: must be an array"));
+                    }
+                    opt_str(&at, a, "first", errors);
+                }
+                "image" => {
+                    need_nonneg_int(&at, a, "width", errors);
+                    opt_nonneg_int(&at, a, "height", errors);
+                }
+                "http" => {
+                    opt_str(&at, a, "path", errors);
+                    exactly_one(&at, a, &["is", "length", "has"], errors);
+                    opt_nonneg_int(&at, a, "length", errors);
+                    if let Some(has_val) = a.get("has")
+                        && !matches!(has_val, Json::Obj(_))
+                    {
+                        errors.push(format!("{at}.has: must be an object"));
+                    }
+                }
+                _ => {}
+            }
             let http = (kind == "http").then(|| {
                 let url = need_str(&at, a, "get", errors).unwrap_or("").to_string();
-                (
-                    url,
-                    a.get("header")
-                        .and_then(Json::str)
-                        .unwrap_or("")
-                        .to_string(),
-                )
+                let header = opt_str(&at, a, "header", errors).unwrap_or("").to_string();
+                (url, header)
             });
             out.push(Action::Expect {
                 check: a.canonical(),
@@ -1274,5 +1383,333 @@ mod tests {
                 "shot final"
             ]
         );
+    }
+
+    fn parse_case_errors(action_json: &str) -> Vec<String> {
+        let src = format!(
+            r#"{{
+                "case": "check-test",
+                "world": {{ "snapshot": "target/snap-warm", "base": "http://app.test" }},
+                "actions": [ {action_json} ]
+            }}"#
+        );
+        let json = Json::parse(&src).expect("valid JSON");
+        match Case::from_json(&json) {
+            Ok(_) => panic!("expected validation failure for {action_json}"),
+            Err(errors) => errors,
+        }
+    }
+
+    fn parse_case_ok(action_json: &str) -> Case {
+        let src = format!(
+            r#"{{
+                "case": "check-test",
+                "world": {{ "snapshot": "target/snap-warm", "base": "http://app.test" }},
+                "actions": [ {action_json} ]
+            }}"#
+        );
+        parse_case(&src)
+    }
+
+    #[test]
+    fn expect_checks_reject_missing_conflicting_and_mistyped_matchers() {
+        let cases: &[(&str, &str)] = &[
+            // url
+            (
+                r#"{ "expect": "url" }"#,
+                "actions[0]: needs exactly one of glob, regex",
+            ),
+            (
+                r#"{ "expect": "url", "glob": "**/a", "regex": "a" }"#,
+                "actions[0]: needs exactly one of glob, regex",
+            ),
+            (
+                r#"{ "expect": "url", "glob": 123 }"#,
+                "actions[0].glob: must be a string",
+            ),
+            (
+                r#"{ "expect": "url", "regex": true }"#,
+                "actions[0].regex: must be a string",
+            ),
+            // count
+            (
+                r#"{ "expect": "count", "target": { "role": "alert" } }"#,
+                "actions[0]: missing \"is\"",
+            ),
+            (
+                r#"{ "expect": "count", "target": { "role": "alert" }, "is": -1 }"#,
+                "actions[0].is: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "count", "target": { "role": "alert" }, "is": 1.5 }"#,
+                "actions[0].is: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "count", "target": { "role": "alert" }, "is": "1" }"#,
+                "actions[0].is: must be a non-negative integer",
+            ),
+            // text
+            (
+                r#"{ "expect": "text", "target": { "role": "alert" } }"#,
+                "actions[0]: needs exactly one of is, contains",
+            ),
+            (
+                r#"{ "expect": "text", "target": { "role": "alert" }, "is": "a", "contains": "b" }"#,
+                "actions[0]: needs exactly one of is, contains",
+            ),
+            (
+                r#"{ "expect": "text", "target": { "role": "alert" }, "is": 42 }"#,
+                "actions[0].is: must be a string",
+            ),
+            (
+                r#"{ "expect": "text", "target": { "role": "alert" }, "contains": false }"#,
+                "actions[0].contains: must be a string",
+            ),
+            // value
+            (
+                r#"{ "expect": "value", "target": { "label": "Email" } }"#,
+                "actions[0]: missing \"is\"",
+            ),
+            (
+                r#"{ "expect": "value", "target": { "label": "Email" }, "is": 7 }"#,
+                "actions[0].is: must be a string",
+            ),
+            // attr
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "is": "true" }"#,
+                "actions[0]: missing \"name\"",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": "", "is": "true" }"#,
+                "actions[0].name: must be a non-empty string",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": 1, "is": "true" }"#,
+                "actions[0].name: must be a string",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": "class" }"#,
+                "actions[0]: needs exactly one of is, has_word",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": "class", "is": "dark", "has_word": "dark" }"#,
+                "actions[0]: needs exactly one of is, has_word",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": "class", "is": true }"#,
+                "actions[0].is: must be a string",
+            ),
+            (
+                r#"{ "expect": "attr", "target": { "page": true }, "name": "class", "has_word": 5 }"#,
+                "actions[0].has_word: must be a string",
+            ),
+            // list
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "first": "a" }"#,
+                "actions[0]: missing \"attr\"",
+            ),
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "", "first": "a" }"#,
+                "actions[0].attr: must be a non-empty string",
+            ),
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id" }"#,
+                "actions[0]: needs exactly one of is, first",
+            ),
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id", "is": ["a"], "first": "a" }"#,
+                "actions[0]: needs exactly one of is, first",
+            ),
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id", "is": "a" }"#,
+                "actions[0].is: must be an array",
+            ),
+            (
+                r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id", "first": 1 }"#,
+                "actions[0].first: must be a string",
+            ),
+            // image
+            (
+                r#"{ "expect": "image", "target": { "tag": "img" } }"#,
+                "actions[0]: missing \"width\"",
+            ),
+            (
+                r#"{ "expect": "image", "target": { "tag": "img" }, "width": -10 }"#,
+                "actions[0].width: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "image", "target": { "tag": "img" }, "width": 12.5 }"#,
+                "actions[0].width: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "image", "target": { "tag": "img" }, "width": 64, "height": "64" }"#,
+                "actions[0].height: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "image", "target": { "tag": "img" }, "width": 64, "height": -1 }"#,
+                "actions[0].height: must be a non-negative integer",
+            ),
+            // http
+            (
+                r#"{ "expect": "http", "is": { "ok": true } }"#,
+                "actions[0]: missing \"get\"",
+            ),
+            (
+                r#"{ "expect": "http", "get": 123, "is": { "ok": true } }"#,
+                "actions[0].get: must be a string",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "header": 123, "is": true }"#,
+                "actions[0].header: must be a string",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "path": 123, "is": true }"#,
+                "actions[0].path: must be a string",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health" }"#,
+                "actions[0]: needs exactly one of is, length, has",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "is": [], "length": 0 }"#,
+                "actions[0]: needs exactly one of is, length, has",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "length": -1 }"#,
+                "actions[0].length: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "length": 1.2 }"#,
+                "actions[0].length: must be a non-negative integer",
+            ),
+            (
+                r#"{ "expect": "http", "get": "/api/health", "has": ["not-obj"] }"#,
+                "actions[0].has: must be an object",
+            ),
+        ];
+
+        for (action_json, want) in cases {
+            let errors = parse_case_errors(action_json);
+            assert!(
+                errors.iter().any(|e| e.contains(want)),
+                "for {action_json}, expected error containing {want:?}, got {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expect_checks_accept_valid_forms_and_preserve_wire_format() {
+        let valid = [
+            r#"{ "expect": "url", "glob": "**/dashboard" }"#,
+            r#"{ "expect": "url", "regex": "^https?://" }"#,
+            r#"{ "expect": "count", "target": { "role": "alert" }, "is": 0 }"#,
+            r#"{ "expect": "text", "target": { "role": "alert" }, "is": "" }"#,
+            r#"{ "expect": "text", "target": { "role": "alert" }, "contains": "ok" }"#,
+            r#"{ "expect": "value", "target": { "label": "Email" }, "is": "a@b.test" }"#,
+            r#"{ "expect": "attr", "target": { "page": true }, "name": "data-ready", "is": "true" }"#,
+            r#"{ "expect": "attr", "target": { "page": true }, "name": "class", "has_word": "dark" }"#,
+            r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id", "is": [] }"#,
+            r#"{ "expect": "list", "target": { "tag": "li" }, "attr": "id", "first": "a" }"#,
+            r#"{ "expect": "image", "target": { "tag": "img" }, "width": 256 }"#,
+            r#"{ "expect": "image", "target": { "tag": "img" }, "width": 256, "height": 128 }"#,
+            r#"{ "expect": "http", "get": "/api/health", "is": null }"#,
+            r#"{ "expect": "http", "get": "/api/items", "header": "x-test: 1", "path": "data", "length": 0 }"#,
+            r#"{ "expect": "http", "get": "/api/items", "path": "data", "has": { "id": 1 } }"#,
+        ];
+        for action_json in valid {
+            let case = parse_case_ok(action_json);
+            let lines = &case.branch_lines()[0].1;
+            assert!(
+                lines[1].starts_with("check ") || lines[1].starts_with("checkhttp "),
+                "unexpected wire line for {action_json}: {}",
+                lines[1]
+            );
+        }
+    }
+
+    #[test]
+    fn target_routing_accepts_nameless_role_and_rejects_dual_base() {
+        let case = parse_case_ok(r#"{ "expect": "visible", "target": { "role": "alert" } }"#);
+        let lines = &case.branch_lines()[0].1;
+        assert_eq!(
+            lines[1],
+            r#"check {"expect":"visible","target":{"role":"alert"}}"#
+        );
+
+        let tap_case = parse_case_ok(r#"{ "do": "activate", "target": { "role": "alert" } }"#);
+        assert_eq!(tap_case.branch_lines()[0].1[1], r#"tap 1 {"role":"alert"}"#);
+
+        let dual_errors = parse_case_errors(
+            r#"{ "expect": "visible", "target": { "verify": "x", "role": "button" } }"#,
+        );
+        assert!(
+            dual_errors
+                .iter()
+                .any(|e| e.contains("actions[0].target: needs exactly one of")
+                    && e.contains("got verify, role")),
+            "unexpected errors: {dual_errors:?}"
+        );
+
+        let bad_verify = parse_case_errors(r#"{ "do": "activate", "target": { "verify": 123 } }"#);
+        assert!(
+            bad_verify
+                .iter()
+                .any(|e| e.contains("actions[0].target.verify: must be a string")),
+            "unexpected errors: {bad_verify:?}"
+        );
+
+        let bad_role_name = parse_case_errors(
+            r#"{ "do": "activate", "target": { "role": "button", "name": 123 } }"#,
+        );
+        assert!(
+            bad_role_name
+                .iter()
+                .any(|e| e.contains("actions[0].target.name: must be a string")),
+            "unexpected errors: {bad_role_name:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_does_not_alias_fill_to_type_but_keeps_input() {
+        let known = &["type", "activate"];
+        let fill_msg = unknown("actions[0].do", "action", "fill", known);
+        assert!(
+            !fill_msg.contains("did you mean \"type\""),
+            "unexpected suggestion for fill: {fill_msg}"
+        );
+        let input_msg = unknown("actions[0].do", "action", "input", known);
+        assert!(
+            input_msg.contains("did you mean \"type\""),
+            "expected suggestion for input: {input_msg}"
+        );
+    }
+
+    #[test]
+    fn all_quayside_cases_validate_cleanly() {
+        fn collect_json(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read case dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_json(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds/quayside/app/cases");
+        let mut files = Vec::new();
+        collect_json(&dir, &mut files);
+        files.sort();
+        assert_eq!(files.len(), 28, "expected 28 Quayside case files");
+
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("read case file");
+            let json = Json::parse(&text)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            Case::from_json(&json)
+                .unwrap_or_else(|errs| panic!("failed to validate {}: {errs:?}", path.display()));
+        }
     }
 }

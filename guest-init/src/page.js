@@ -157,52 +157,89 @@
   }
   const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
   const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+  const isNonNegInt = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+  const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
   function check(c, body) {
+    if (!isObj(c)) return "invalid check";
     const t = c.target;
     switch (c.expect) {
       case "url": {
+        const hasGlob = c.glob !== undefined;
+        const hasRegex = c.regex !== undefined;
+        if (hasGlob === hasRegex) return "invalid url check: needs exactly one of glob or regex";
+        if (hasGlob && typeof c.glob !== "string") return "invalid url check: glob must be a string";
+        if (hasRegex && typeof c.regex !== "string") return "invalid url check: regex must be a string";
         const u = location.href;
-        const ok = c.glob ? glob(c.glob).test(u) : new RegExp(c.regex).test(u);
+        const ok = hasGlob ? glob(c.glob).test(u) : new RegExp(c.regex).test(u);
         return ok ? "ok" : "url is " + u;
       }
       case "visible": {
+        if (!isObj(t)) return "invalid visible check: missing target";
         const list = find(t);
         return list.some(visible) ? "ok" : list.length ? `${list.length} match, none visible` : "no match";
       }
       case "count": {
+        if (!isObj(t)) return "invalid count check: missing target";
+        if (!isNonNegInt(c.is)) return "invalid count check: is must be a non-negative integer";
         const n = find(t).length;
         return n === c.is ? "ok" : `count is ${n}`;
       }
       case "text": {
+        if (!isObj(t)) return "invalid text check: missing target";
+        const hasIs = c.is !== undefined;
+        const hasContains = c.contains !== undefined;
+        if (hasIs === hasContains) return "invalid text check: needs exactly one of is or contains";
+        if (hasIs && typeof c.is !== "string") return "invalid text check: is must be a string";
+        if (hasContains && typeof c.contains !== "string") return "invalid text check: contains must be a string";
         const e = one(t);
         if (!e) return "no match";
         const s = ownText(e);
-        if (c.is !== undefined) return s === c.is ? "ok" : `text is ${JSON.stringify(s)}`;
+        if (hasIs) return s === c.is ? "ok" : `text is ${JSON.stringify(s)}`;
         return s.includes(c.contains) ? "ok" : `text is ${JSON.stringify(s)}`;
       }
       case "value": {
+        if (!isObj(t)) return "invalid value check: missing target";
+        if (typeof c.is !== "string") return "invalid value check: is must be a string";
         const e = one(t);
         if (!e) return "no match";
         return e.value === c.is ? "ok" : `value is ${JSON.stringify(e.value)}`;
       }
       case "attr": {
+        if (!isObj(t)) return "invalid attr check: missing target";
+        if (typeof c.name !== "string" || !c.name) return "invalid attr check: name must be a non-empty string";
+        const hasIs = c.is !== undefined;
+        const hasWord = c.has_word !== undefined;
+        if (hasIs === hasWord) return "invalid attr check: needs exactly one of is or has_word";
+        if (hasIs && typeof c.is !== "string") return "invalid attr check: is must be a string";
+        if (hasWord && typeof c.has_word !== "string") return "invalid attr check: has_word must be a string";
         const e = one(t);
         if (!e) return "no match";
         const v = e.getAttribute(c.name);
-        if (c.is !== undefined) return v === c.is ? "ok" : `${c.name} is ${JSON.stringify(v)}`;
+        if (hasIs) return v === c.is ? "ok" : `${c.name} is ${JSON.stringify(v)}`;
         return (v || "").split(/\s+/).includes(c.has_word) ? "ok" : `${c.name} is ${JSON.stringify(v)}`;
       }
       case "enabled": {
+        if (!isObj(t)) return "invalid enabled check: missing target";
         const e = one(t);
         if (!e) return "no match";
         return !e.disabled && e.getAttribute("aria-disabled") !== "true" ? "ok" : "disabled";
       }
       case "list": {
+        if (!isObj(t)) return "invalid list check: missing target";
+        if (typeof c.attr !== "string" || !c.attr) return "invalid list check: attr must be a non-empty string";
+        const hasIs = c.is !== undefined;
+        const hasFirst = c.first !== undefined;
+        if (hasIs === hasFirst) return "invalid list check: needs exactly one of is or first";
+        if (hasIs && !Array.isArray(c.is)) return "invalid list check: is must be an array";
+        if (hasFirst && typeof c.first !== "string") return "invalid list check: first must be a string";
         const vals = find(t).map((e) => e.getAttribute(c.attr));
-        if (c.is !== undefined) return same(vals, c.is) ? "ok" : `list is ${JSON.stringify(vals)}`;
-        return vals[0] === c.first ? "ok" : `list is ${JSON.stringify(vals.slice(0, 5))}`;
+        if (hasIs) return same(vals, c.is) ? "ok" : `list is ${JSON.stringify(vals)}`;
+        return vals.length > 0 && vals[0] === c.first ? "ok" : `list is ${JSON.stringify(vals.slice(0, 5))}`;
       }
       case "image": {
+        if (!isObj(t)) return "invalid image check: missing target";
+        if (!isNonNegInt(c.width)) return "invalid image check: width must be a non-negative integer";
+        if (c.height !== undefined && !isNonNegInt(c.height)) return "invalid image check: height must be a non-negative integer";
         const e = one(t);
         if (!e) return "no match";
         const got = [e.complete, e.naturalWidth, e.naturalHeight];
@@ -216,6 +253,11 @@
         return d <= 0 ? "ok" : `scrolls sideways by ${d} px`;
       }
       case "http": {
+        if (c.path !== undefined && typeof c.path !== "string") return "invalid http check: path must be a string";
+        const rules = [c.is !== undefined, c.length !== undefined, c.has !== undefined].filter(Boolean).length;
+        if (rules !== 1) return "invalid http check: needs exactly one of is, length, or has";
+        if (c.length !== undefined && !isNonNegInt(c.length)) return "invalid http check: length must be a non-negative integer";
+        if (c.has !== undefined && !isObj(c.has)) return "invalid http check: has must be an object";
         let v;
         try {
           v = pick(JSON.parse(body), c.path);
@@ -224,11 +266,8 @@
         }
         if (c.is !== undefined) return same(v, c.is) ? "ok" : `${c.path || "body"} is ${JSON.stringify(v)}`;
         if (c.length !== undefined) return Array.isArray(v) && v.length === c.length ? "ok" : `${c.path} is ${JSON.stringify(v)}`;
-        if (c.has !== undefined) {
-          const ok = Array.isArray(v) && v.some((x) => Object.entries(c.has).every(([k, w]) => x && x[k] === w));
-          return ok ? "ok" : `${c.path} is ${JSON.stringify(v).slice(0, 200)}`;
-        }
-        return "no rule";
+        const ok = Array.isArray(v) && v.some((x) => Object.entries(c.has).every(([k, w]) => x && x[k] === w));
+        return ok ? "ok" : `${c.path} is ${JSON.stringify(v).slice(0, 200)}`;
       }
       default:
         return "unknown check " + c.expect;
