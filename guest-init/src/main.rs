@@ -171,6 +171,7 @@ struct Browser {
     session: String,
     dom_ax_enabled: bool,
     page_js_ready: bool,
+    after_advance: bool,
     inflight: std::collections::BTreeMap<String, Request>,
     net_active: Instant,
     offsite: Vec<String>,
@@ -248,6 +249,7 @@ impl Browser {
             session: String::new(),
             dom_ax_enabled: false,
             page_js_ready: false,
+            after_advance: false,
             inflight: Default::default(),
             net_active: Instant::now(),
             offsite: Vec::new(),
@@ -372,6 +374,7 @@ impl Browser {
                         && m.contains("\"mimeType\":\"text/event-stream\"")
                     {
                         self.inflight.remove(&id);
+                        self.net_active = Instant::now();
                     } else if let Some(r) = self.inflight.get_mut(&id) {
                         r.responded |= method == "Network.responseReceived";
                         r.last = Instant::now();
@@ -570,10 +573,19 @@ impl Browser {
             || self.net_active.elapsed() < SETTLE_WINDOW
     }
 
+    fn settle_done(&self, q: &str, last: &str, require_match: bool) -> bool {
+        let has_popup = q.contains(" popup ");
+        !self.network_waiting()
+            && q.ends_with(" idle")
+            && ((!has_popup && !require_match) || q == last)
+    }
+
     fn settle(&mut self, kmsg: &mut File) -> Option<()> {
         let until = Instant::now() + Duration::from_secs(30);
         let mut last = String::new();
         let mut rounds = 0;
+        let require_match = self.after_advance;
+        self.after_advance = false;
         loop {
             while let Ok(m) = self.cdp_in.try_recv() {
                 self.on_event(&m);
@@ -585,9 +597,7 @@ impl Browser {
                 self.on_event(&m);
             }
             rounds += 1;
-            let waiting = self.network_waiting();
-            let has_popup = q.contains(" popup ");
-            if !waiting && q.ends_with(" idle") && (!has_popup || q == last) {
+            if self.settle_done(&q, &last, require_match) {
                 log(kmsg, &format!("settled after {rounds} rounds"));
                 return Some(());
             }
@@ -787,6 +797,7 @@ impl Browser {
                 loop {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
+                        self.after_advance = true;
                         return Some(());
                     }
                     let Ok(line) = self.console.recv_timeout(left) else {
@@ -1618,6 +1629,7 @@ mod tests {
             session: String::new(),
             dom_ax_enabled: false,
             page_js_ready: false,
+            after_advance: false,
             inflight: Default::default(),
             net_active: Instant::now(),
             offsite: Vec::new(),
@@ -1769,10 +1781,27 @@ mod tests {
             r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2","loaderId":"l1","request":{"url":"http://127.0.0.1:3100/api/events"}}}"#,
         );
         assert!(browser.inflight.contains_key("2"));
+        browser.net_active = Instant::now() - Duration::from_millis(100);
         browser.on_event(
             r#"{"method":"Network.responseReceived","params":{"requestId":"2","response":{"mimeType":"text/event-stream"}}}"#,
         );
         assert!(!browser.inflight.contains_key("2"));
+        assert!(browser.network_waiting());
+        let _ = browser.child.wait();
+    }
+
+    #[test]
+    fn settle_done_requires_two_matching_rounds_for_popup_and_advance() {
+        let (mut browser, _tx, _sink) = test_browser();
+        browser.net_active = Instant::now() - Duration::from_millis(100);
+        let plain = "0 http://127.0.0.1:3100/dashboard complete loaded true 4 idle";
+        assert!(browser.settle_done(plain, "", false));
+        assert!(!browser.settle_done(plain, "", true));
+        assert!(browser.settle_done(plain, plain, true));
+
+        let popup = "0 http://127.0.0.1:3100/invoices complete loaded true 4 popup http://127.0.0.1:3100/invoices/inv_0011 complete true 1200 idle";
+        assert!(!browser.settle_done(popup, "", false));
+        assert!(browser.settle_done(popup, popup, false));
         let _ = browser.child.wait();
     }
 }

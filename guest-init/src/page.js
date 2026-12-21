@@ -240,11 +240,33 @@
         return "unknown check " + c.expect;
     }
   }
-  const QUIET_MS = 80;
+  const QUIET_MS = 50;
   let mutations = 0;
   let lastMutation = -Infinity;
   let popupUrl = "";
   let observing = false;
+  const docBusy = (d) =>
+    d.readyState !== "complete" ||
+    d.fonts.status !== "loaded" ||
+    d.documentElement?.getAttribute("data-ready") === "false" ||
+    Boolean(d.querySelector('[aria-busy="true"], [data-skeleton]'));
+  function popupState() {
+    const p = window.__glimpsePopup;
+    try {
+      if (p && !p.closed) {
+        if (!p.document || !p.document.documentElement) {
+          return { extra: ["popup"], busy: true };
+        }
+        const ready = p.document.documentElement.getAttribute("data-ready") ?? "";
+        const extra = ["popup", p.location.href, p.document.readyState, ready, p.document.documentElement.outerHTML.length];
+        const busy = docBusy(p.document) || (popupUrl !== "about:blank" && p.location.href === "about:blank");
+        return { extra, busy };
+      }
+    } catch (e) {
+      return { extra: ["popup", "unreadable"], busy: true };
+    }
+    return { extra: [], busy: false };
+  }
   async function quiet() {
     if (!observing) {
       observing = true;
@@ -263,40 +285,24 @@
         r(true);
       });
     });
-    const since = performance.now() - lastMutation;
-    if (since < QUIET_MS) {
-      await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
-    }
-    await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
-    const p = window.__glimpsePopup;
-    let extra = [];
-    let popupBusy = false;
-    try {
-      if (p && !p.closed) {
-        if (!p.document) {
-          extra = ["popup"];
-          popupBusy = true;
-        } else {
-          extra = ["popup", p.location.href, p.document.readyState, p.document.documentElement.outerHTML.length];
-          if (p.document.readyState !== "complete" || (popupUrl !== "about:blank" && p.location.href === "about:blank")) {
-            popupBusy = true;
-          }
-        }
+    let pop = popupState();
+    if (idle && !docBusy(document) && !pop.busy) {
+      const since = performance.now() - lastMutation;
+      if (since < QUIET_MS) {
+        await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
       }
-    } catch (e) {
-      extra = ["popup", "unreadable"];
-      popupBusy = true;
+      await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
+      pop = popupState();
     }
+    const ready = document.documentElement?.getAttribute("data-ready") ?? "";
     const busy =
       !idle ||
-      popupBusy ||
+      pop.busy ||
       mutations !== startMutations ||
       location.href !== startHref ||
       performance.now() - lastMutation < QUIET_MS ||
-      document.fonts.status !== "loaded" ||
-      document.readyState !== "complete" ||
-      Boolean(document.querySelector('[aria-busy="true"]'));
-    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, mutations, ...extra, busy ? "busy " + performance.now() : "idle"].join(" ");
+      docBusy(document);
+    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, busy ? "busy " + performance.now() : "idle"].join(" ");
   }
   function popup(url) {
     popupUrl = url;
