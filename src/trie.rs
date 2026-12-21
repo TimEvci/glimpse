@@ -23,8 +23,58 @@ struct Tree {
 }
 
 static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STATUS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn write_byte(fd: i32, b: u8) {
+    loop {
+        match unsafe { os::write(fd, (&b as *const u8).cast(), 1) } {
+            1 => break,
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+}
+
+fn fork_child(
+    children: &mut Vec<(i32, i32)>,
+    body: impl FnOnce() -> !,
+) -> Result<(), std::io::Error> {
+    let mut fds = [0i32; 2];
+    if unsafe { os::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pid = unsafe { os::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            os::close(fds[0]);
+            os::close(fds[1]);
+        }
+        return Err(err);
+    }
+    if pid == 0 {
+        unsafe { os::close(fds[0]) };
+        for &(_, rfd) in children.iter() {
+            unsafe { os::close(rfd) };
+        }
+        STATUS_FD.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+        body();
+    }
+    unsafe { os::close(fds[1]) };
+    children.push((pid, fds[0]));
+    Ok(())
+}
 
 struct Tokens(i32, i32);
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        unsafe {
+            os::close(self.0);
+            os::close(self.1);
+        }
+    }
+}
 
 impl Tokens {
     fn new(n: usize) -> Tokens {
@@ -50,6 +100,10 @@ impl Tokens {
             }
         }
         HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fd = STATUS_FD.load(std::sync::atomic::Ordering::SeqCst);
+        if fd >= 0 {
+            write_byte(fd, b'a');
+        }
     }
     fn release(&self) {
         HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -65,17 +119,43 @@ impl Tokens {
                 ),
             }
         }
+        let fd = STATUS_FD.swap(-1, std::sync::atomic::Ordering::SeqCst);
+        if fd >= 0 {
+            write_byte(fd, b'r');
+            unsafe { os::close(fd) };
+        }
     }
-    fn wait(&self, pids: Vec<i32>) {
-        for pid in pids {
+    fn wait(&self, children: Vec<(i32, i32)>) {
+        for (pid, status_r) in children {
             let mut status = 0;
             while unsafe { os::waitpid(pid, &mut status, 0) } == -1
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
             {
             }
-            let signal = status & 0x7f;
-            if signal != 0 && signal != 0x7f {
-                eprintln!("trie: process {pid} died by signal {signal}; its job token is returned");
+            let mut buf = [0u8; 2];
+            let mut n = 0;
+            while n < buf.len() {
+                match unsafe { os::read(status_r, buf[n..].as_mut_ptr().cast(), buf.len() - n) } {
+                    0 => break,
+                    k if k > 0 => n += k as usize,
+                    -1 if std::io::Error::last_os_error().kind()
+                        == std::io::ErrorKind::Interrupted => {}
+                    _ => break,
+                }
+            }
+            unsafe { os::close(status_r) };
+            if n == 1 {
+                let signal = status & 0x7f;
+                if signal != 0 && signal != 0x7f {
+                    eprintln!(
+                        "trie: process {pid} died by signal {signal}; its job token is returned"
+                    );
+                } else {
+                    let code = (status >> 8) & 0xff;
+                    eprintln!(
+                        "trie: process {pid} exited with {code} without releasing its job token; token returned"
+                    );
+                }
                 self.release();
             }
         }
@@ -291,20 +371,17 @@ fn walk(vm: &mut Vm<Platform>, r: &Run, n: usize) {
             let _ = std::io::stdout().flush();
             let mut pids = Vec::new();
             for &c in children {
-                let pid = unsafe { os::fork() };
-                if pid < 0 {
-                    eprintln!("trie: fork failed: {}", std::io::Error::last_os_error());
-                    break;
-                }
-                if pid == 0 {
+                if let Err(e) = fork_child(&mut pids, || {
                     child(r, || {
                         vm.cpu = Platform::new();
                         vm.cpu.map_ram(vm.ram, RAM_BASE, ram_size());
                         vm.set_cpu_state(&state);
                         walk(vm, r, c)
-                    });
+                    })
+                }) {
+                    eprintln!("trie: fork failed: {e}");
+                    break;
                 }
-                pids.push(pid);
             }
             r.tokens.wait(pids);
         }
@@ -373,9 +450,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let _ = std::io::stdout().flush();
     let mut pids = Vec::new();
     for (world, root) in &roots {
-        let pid = unsafe { os::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
+        fork_child(&mut pids, || {
             child(&run, || {
                 let dir = PathBuf::from(world);
                 let (cpu, gic) = read_state(&dir);
@@ -389,9 +464,9 @@ pub fn run(args: &[String]) -> ExitCode {
                 vm.set_cpu_state(&cpu);
                 vm.gic = gic;
                 walk(&mut vm, &run, *root)
-            });
-        }
-        pids.push(pid);
+            })
+        })
+        .expect("fork failed");
     }
     tokens.wait(pids);
     let reported = std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0);
@@ -504,5 +579,84 @@ mod tests {
             tree.leaves[0].frames,
             PathBuf::from("target/case-frames/dashboard-desktop-light")
         );
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[cfg(target_os = "macos")]
+    type Nfds = u32;
+    #[cfg(not(target_os = "macos"))]
+    type Nfds = u64;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+    }
+
+    fn available_tokens(tokens: &Tokens) -> usize {
+        let mut count = 0;
+        loop {
+            let mut pfd = PollFd {
+                fd: tokens.0,
+                events: 1,
+                revents: 0,
+            };
+            if unsafe { poll(&mut pfd, 1, 0) } <= 0 || (pfd.revents & 1) == 0 {
+                break;
+            }
+            tokens.acquire();
+            count += 1;
+        }
+        for _ in 0..count {
+            tokens.release();
+        }
+        count
+    }
+
+    #[test]
+    fn non_signal_exit_returns_token() {
+        let tokens = Tokens::new(2);
+        let mut children = Vec::new();
+        fork_child(&mut children, || {
+            tokens.acquire();
+            unsafe { os::_exit(1) }
+        })
+        .expect("fork");
+        tokens.wait(children);
+        assert_eq!(available_tokens(&tokens), 2);
+    }
+
+    #[test]
+    fn sigkill_after_release_does_not_inflate_pool() {
+        let tokens = Tokens::new(2);
+        let mut children = Vec::new();
+        fork_child(&mut children, || {
+            tokens.acquire();
+            tokens.release();
+            unsafe { os::kill(std::process::id() as i32, 9) };
+            unsafe { os::_exit(1) }
+        })
+        .expect("fork");
+        tokens.wait(children);
+        assert_eq!(available_tokens(&tokens), 2);
+    }
+
+    #[test]
+    fn sigkill_before_acquire_does_not_inflate_pool() {
+        let tokens = Tokens::new(1);
+        tokens.acquire();
+        let mut children = Vec::new();
+        fork_child(&mut children, || {
+            unsafe { os::kill(std::process::id() as i32, 9) };
+            unsafe { os::_exit(1) }
+        })
+        .expect("fork");
+        tokens.wait(children);
+        tokens.release();
+        assert_eq!(available_tokens(&tokens), 1);
     }
 }
