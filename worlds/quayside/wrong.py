@@ -31,7 +31,7 @@ def no_mark(c, i):
 
 
 def narrow(c, i):
-    c["actions"][0]["width"] = 120
+    next(a for a in c["actions"] if a.get("do") == "viewport")["width"] = 120
 
 
 def one_line_remove(c, i):
@@ -64,6 +64,10 @@ def self_test():
     assert not ok
     ok, _, _, _ = check_results(0, "FAIL  a.json\nFAIL  b.json", 2)
     assert not ok
+    case = {"actions": [{"do": "navigate", "url": "/invoices"}, {"do": "viewport", "width": 1280, "height": 800}]}
+    narrow(case, 0)
+    assert "width" not in case["actions"][0]
+    assert case["actions"][1]["width"] == 120
     print("wrong.py self-test passed")
 
 

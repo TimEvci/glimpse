@@ -86,6 +86,38 @@ fn leaf_frames(stem: &str, branch: &str) -> PathBuf {
     PathBuf::from("target/case-frames").join(stem).join(branch)
 }
 
+fn build_tree(files: &[String], cases: &[&case::Case]) -> (Tree, Vec<(String, usize)>) {
+    let mut worlds: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    let mut leaves = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        let stem = Path::new(&files[i])
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        for (branch, lines) in c.branch_lines() {
+            worlds
+                .entry(c.snapshot.clone())
+                .or_default()
+                .push(leaves.len());
+            leaves.push(Leaf {
+                case: i,
+                needles: c.memory_needles(&branch),
+                frames: leaf_frames(&stem, &branch),
+                branch,
+                cost: cost(&lines),
+                lines,
+            });
+        }
+    }
+    let mut nodes = Vec::new();
+    let roots: Vec<(String, usize)> = worlds
+        .into_iter()
+        .map(|(w, ids)| (w, build(&mut nodes, &leaves, ids, 0)))
+        .collect();
+    (Tree { leaves, nodes }, roots)
+}
+
 fn cost(lines: &[String]) -> u64 {
     lines
         .iter()
@@ -315,40 +347,18 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
     let files = kept;
-    let mut worlds: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
-    let mut leaves = Vec::new();
-    for (i, (c, _, _)) in cases.iter().enumerate() {
-        let stem = Path::new(&files[i])
+    for f in &files {
+        let stem = Path::new(f)
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let frames = PathBuf::from("target/case-frames").join(&stem);
-        let _ = std::fs::remove_dir_all(&frames);
-        for (branch, lines) in c.branch_lines() {
-            worlds
-                .entry(c.snapshot.clone())
-                .or_default()
-                .push(leaves.len());
-            let branch_frames = leaf_frames(&stem, &branch);
-            leaves.push(Leaf {
-                case: i,
-                needles: c.memory_needles(&branch),
-                branch,
-                cost: cost(&lines),
-                lines,
-                frames: branch_frames,
-            });
-        }
+        let _ = std::fs::remove_dir_all(PathBuf::from("target/case-frames").join(&stem));
     }
-    let total_lines: usize = leaves.iter().map(|l| l.lines.len()).sum();
-    let mut nodes = Vec::new();
-    let roots: Vec<(String, usize)> = worlds
-        .into_iter()
-        .map(|(w, ids)| (w, build(&mut nodes, &leaves, ids, 0)))
-        .collect();
-    let trie_lines: usize = nodes.iter().map(|n| n.lines.len()).sum();
-    let tree = Tree { leaves, nodes };
+    let case_refs: Vec<&case::Case> = cases.iter().map(|(c, _, _)| c).collect();
+    let (tree, roots) = build_tree(&files, &case_refs);
+    let total_lines: usize = tree.leaves.iter().map(|l| l.lines.len()).sum();
+    let trie_lines: usize = tree.nodes.iter().map(|n| n.lines.len()).sum();
     let out = PathBuf::from("target/trie-results").join(std::process::id().to_string());
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).expect("results dir");
@@ -444,14 +454,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leaf_frames_isolates_branches() {
-        let a = leaf_frames("pay-double-click", "once");
-        let b = leaf_frames("pay-double-click", "twice");
-        assert_eq!(a, PathBuf::from("target/case-frames/pay-double-click/once"));
-        assert_eq!(
-            b,
-            PathBuf::from("target/case-frames/pay-double-click/twice")
-        );
-        assert_ne!(a, b);
+    fn forked_branches_get_isolated_frame_dirs() {
+        let json = json::Json::parse(
+            r#"{
+                "case": "double-click",
+                "world": { "snapshot": "target/snap-warm", "base": "http://127.0.0.1:3100" },
+                "actions": [{ "do": "navigate", "url": "/pay" }],
+                "forks": {
+                    "once": [{ "do": "shot", "name": "final" }],
+                    "twice": [{ "do": "advance", "ms": 100 }, { "do": "shot", "name": "final" }]
+                }
+            }"#,
+        )
+        .expect("valid JSON");
+        let c = case::Case::from_json(&json).expect("valid case");
+        let files = vec!["cases/pay-double-click.json".to_string()];
+        let (tree, roots) = build_tree(&files, &[&c]);
+        assert_eq!(roots.len(), 1);
+        let root = &tree.nodes[roots[0].1];
+        assert_eq!(root.children.len(), 2);
+        let frame_dirs: Vec<&PathBuf> = root
+            .children
+            .iter()
+            .map(|&child| &tree.leaves[tree.nodes[child].leaves[0]].frames)
+            .collect();
+        assert_ne!(frame_dirs[0], frame_dirs[1]);
+        assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/once")));
+        assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/twice")));
     }
 }
