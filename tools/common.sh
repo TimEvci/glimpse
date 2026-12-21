@@ -91,14 +91,36 @@ require_rust_target() {
   exit 1
 }
 
+glimpse_arch() {
+  case "${GLIMPSE_ARCH:-$(uname -m)}" in
+    arm64 | aarch64) printf 'aarch64\n' ;;
+    x86_64 | amd64) printf 'x86_64\n' ;;
+    *)
+      printf 'FAIL: unsupported architecture: %s\n' "${GLIMPSE_ARCH:-$(uname -m)}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+glimpse_musl_target() {
+  printf '%s-unknown-linux-musl\n' "$(glimpse_arch)"
+}
+
 require_kernel() {
   kernel_path=$1
   if [ ! -f "$kernel_path" ] || [ ! -r "$kernel_path" ]; then
-    printf 'FAIL: Debian arm64 kernel image not found: %s\n' "$kernel_path" >&2
-    printf 'Set KERNEL=/path/to/linux or download Debian 6.12.117+deb13-arm64 netboot linux Image:\n' >&2
-    printf '  mkdir -p "$(dirname "%s")"\n' "$kernel_path" >&2
-    printf '  curl -fsSL -o "%s" https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux\n' "$kernel_path" >&2
-    printf 'Expected sha256: 0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65\n' >&2
+    if [ "$(glimpse_arch)" = x86_64 ]; then
+      printf 'FAIL: Debian amd64 kernel image not found: %s\n' "$kernel_path" >&2
+      printf 'Set KERNEL=/path/to/linux or download the Debian amd64 netboot linux image:\n' >&2
+      printf '  mkdir -p "$(dirname "%s")"\n' "$kernel_path" >&2
+      printf '  curl -fsSL -o "%s" https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/netboot/debian-installer/amd64/linux\n' "$kernel_path" >&2
+    else
+      printf 'FAIL: Debian arm64 kernel image not found: %s\n' "$kernel_path" >&2
+      printf 'Set KERNEL=/path/to/linux or download Debian 6.12.117+deb13-arm64 netboot linux Image:\n' >&2
+      printf '  mkdir -p "$(dirname "%s")"\n' "$kernel_path" >&2
+      printf '  curl -fsSL -o "%s" https://deb.debian.org/debian/dists/stable/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux\n' "$kernel_path" >&2
+      printf 'Expected sha256: 0c57da85c644612106cba32d3528151c73b752ad72eb0f20b898f677406e5e65\n' >&2
+    fi
     exit 1
   fi
 }
@@ -106,8 +128,10 @@ require_kernel() {
 preflight_build() {
   resolve_cargo
   require_cmd python3 "Install Python 3 to build the initrd and Alpine root filesystem."
-  require_cmd codesign "codesign is required on macOS to sign Hypervisor.framework binaries."
-  require_rust_target aarch64-unknown-linux-musl
+  if [ "$(uname -s)" = Darwin ]; then
+    require_cmd codesign "codesign is required on macOS to sign Hypervisor.framework binaries."
+  fi
+  require_rust_target "$(glimpse_musl_target)"
 }
 
 run_quiet() {

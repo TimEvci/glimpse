@@ -3,7 +3,9 @@ cd "$(dirname "$0")/../.."
 S="$(cd .. && pwd)"
 CASES="${CASES:-$(pwd)/worlds/quayside/app/cases}"
 L=worlds/quayside/layers.sh
-codesign -d --entitlements - target/release/linux 2>/dev/null | grep -q hypervisor || codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+if [ "$(uname -s)" = Darwin ]; then
+  codesign -d --entitlements - target/release/linux 2>/dev/null | grep -q hypervisor || codesign -f -s - --entitlements entitlements.plist target/release/linux 2>/dev/null
+fi
 from="${1:-base}"
 step() { name="$1"; shift; SKIP_GC=1 sh "$L" "$@" > "target/build-$name.log" 2>&1 || { tail -20 "target/build-$name.log"; exit 1; }
   if grep -q "^FAIL" "target/build-$name.log"; then grep "FAIL\|error" "target/build-$name.log" | head; exit 1; fi
