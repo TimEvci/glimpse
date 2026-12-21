@@ -6,16 +6,19 @@ KERNEL="${KERNEL:-../downloads/debian-kernel/linux}"
 if [ "${1:-}" != case ] && [ "${1:-}" != worlds ]; then
   require_kernel "$KERNEL"
 fi
-(cd guest-init && "$CARGO" build --release --quiet)
+GUEST_TARGET="$(glimpse_musl_target)"
+(cd guest-init && "$CARGO" build --release --quiet --target "$GUEST_TARGET")
 mkdir -p target
 ROOTFS="${ROOTFS:-}"
 if [ -n "$ROOTFS" ]; then
-  python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio --rootfs "$ROOTFS" --file journey.html=guest/journey.html --file pay.html=guest/pay.html
+  python3 -I tools/mkinitrd.py "guest-init/target/$GUEST_TARGET/release/guest-init" target/initrd.cpio --rootfs "$ROOTFS" --file journey.html=guest/journey.html --file pay.html=guest/pay.html
 else
-  python3 -I tools/mkinitrd.py guest-init/target/aarch64-unknown-linux-musl/release/guest-init target/initrd.cpio
+  python3 -I tools/mkinitrd.py "guest-init/target/$GUEST_TARGET/release/guest-init" target/initrd.cpio
 fi
 "$CARGO" build --release --quiet --bin linux
-run_quiet codesign -f -s - --entitlements entitlements.plist target/release/linux
+if [ "$(uname -s)" = Darwin ]; then
+  run_quiet codesign -f -s - --entitlements entitlements.plist target/release/linux
+fi
 if [ "${1:-}" = case ]; then
   shift
   target/release/linux case "$@"
