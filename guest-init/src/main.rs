@@ -163,6 +163,7 @@ struct Browser {
     next_id: u64,
     session: String,
     dom_ax_enabled: bool,
+    page_js_ready: bool,
     inflight: std::collections::BTreeMap<String, Request>,
     net_active: Instant,
     offsite: Vec<String>,
@@ -239,6 +240,7 @@ impl Browser {
             next_id: 1,
             session: String::new(),
             dom_ax_enabled: false,
+            page_js_ready: false,
             inflight: Default::default(),
             net_active: Instant::now(),
             offsite: Vec::new(),
@@ -272,16 +274,6 @@ impl Browser {
         b.session = field(&attached, "sessionId")?.to_string();
         let session = b.session.clone();
         b.call(Some(&session), "Page.enable", "{}")?;
-        b.call(
-            Some(&session),
-            "Page.addScriptToEvaluateOnNewDocument",
-            &format!("{{\"source\":\"{}\"}}", page_js_esc()),
-        )?;
-        b.call(
-            Some(&session),
-            "Runtime.evaluate",
-            &format!("{{\"expression\":\"{}\"}}", page_js_esc()),
-        )?;
         Some(b)
     }
 
@@ -351,6 +343,7 @@ impl Browser {
                 }
             }
             "Page.frameNavigated" if !m.contains("\"parentId\"") => {
+                self.page_js_ready = false;
                 if let Some(loader) = field(m, "loaderId") {
                     self.inflight.retain(|_, r| r.loader == loader);
                 }
@@ -411,19 +404,32 @@ impl Browser {
     }
 
     fn eval_str(&mut self, expr: &str, gesture: bool) -> Option<String> {
+        while let Ok(m) = self.cdp_in.try_recv() {
+            self.on_event(&m);
+        }
         let session = self.session.clone();
-        let params = format!(
-            "{{\"expression\":\"{}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
-            json_esc(expr)
-        );
-        let mut r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+        let escaped = json_esc(expr);
+        let mut r = if self.page_js_ready {
+            let params = format!(
+                "{{\"expression\":\"{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}"
+            );
+            self.call(Some(&session), "Runtime.evaluate", &params)?
+        } else {
+            let params = format!(
+                "{{\"expression\":\"{};{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
+                page_js_esc()
+            );
+            let r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+            self.page_js_ready = !r.contains("\"exceptionDetails\"");
+            r
+        };
         if is_missing_glimpse(&r) {
-            self.call(
-                Some(&session),
-                "Runtime.evaluate",
-                &format!("{{\"expression\":\"{}\"}}", page_js_esc()),
-            )?;
+            let params = format!(
+                "{{\"expression\":\"{};{escaped}\",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":{gesture}}}",
+                page_js_esc()
+            );
             r = self.call(Some(&session), "Runtime.evaluate", &params)?;
+            self.page_js_ready = !r.contains("\"exceptionDetails\"");
         }
         str_field(&r, "value").or_else(|| str_field(&r, "description"))
     }
