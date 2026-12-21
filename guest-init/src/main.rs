@@ -47,6 +47,7 @@ const WORLD: u64 = BROWSER | 4;
 const PUT: u64 = BROWSER | 5;
 const TREEHASH: u64 = BROWSER | 6;
 const INBOX: usize = 16 << 20;
+const DEV_WARP_WORD: usize = 9;
 const SETTLE_MS: u64 = 2000;
 const BROWSER_SETTLE_MS: u64 = 2000;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -754,6 +755,20 @@ impl Browser {
         Some(())
     }
 
+    fn advance_wait(&mut self, kmsg: &mut File, dur: Duration) -> Option<()> {
+        let until = Instant::now() + dur;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Some(());
+            }
+            let Ok(line) = self.console.recv_timeout(left) else {
+                continue;
+            };
+            self.console_line(kmsg, &line)?;
+        }
+    }
+
     fn action(&mut self, kmsg: &mut File, line: &str) -> bool {
         self.try_action(kmsg, line).is_some()
     }
@@ -770,18 +785,13 @@ impl Browser {
                 )?;
                 self.wait_event("Page.loadEventFired")
             }
-            "advance" => {
-                let until = Instant::now() + Duration::from_millis(rest.parse().ok()?);
-                loop {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Some(());
-                    }
-                    let Ok(line) = self.console.recv_timeout(left) else {
-                        continue;
-                    };
-                    self.console_line(kmsg, &line)?;
-                }
+            "advance" => self.advance_wait(kmsg, Duration::from_millis(rest.parse().ok()?)),
+            "warp" => {
+                let ms: u64 = rest.parse().ok()?;
+                set_warp(ms);
+                let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
+                set_warp(0);
+                ok
             }
             "activate" => {
                 let (times, rest) = rest.split_once(' ')?;
@@ -1494,6 +1504,15 @@ fn base64(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cold]
+#[inline(never)]
+fn set_warp(ms: u64) {
+    let dev = DEV.load(std::sync::atomic::Ordering::SeqCst);
+    if !dev.is_null() {
+        unsafe { dev.add(DEV_WARP_WORD).write_volatile(ms) };
+    }
 }
 
 fn send_blob(bytes: &[u8]) {

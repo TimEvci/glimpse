@@ -14,6 +14,7 @@ pub enum Target {
 pub enum Action {
     Navigate(String),
     Advance(u64),
+    Warp(u64),
     Activate(Target, u32),
     Type(Target, String),
     Shot(String),
@@ -78,6 +79,7 @@ const CASE_KEYS: &[&str] = &["case", "world", "seed", "actions", "forks", "prope
 const ACTIONS: &[(&str, &[&str])] = &[
     ("navigate", &["do", "url"]),
     ("advance", &["do", "ms"]),
+    ("warp", &["do", "ms"]),
     ("activate", &["do", "target", "times"]),
     ("type", &["do", "target", "text"]),
     ("shot", &["do", "name"]),
@@ -397,6 +399,7 @@ fn actions(at: &str, v: &Json, errors: &mut Vec<String>) -> Vec<Action> {
         let action = match verb {
             "navigate" => need_str(&at, a, "url", errors).map(|u| Action::Navigate(u.to_string())),
             "advance" => need_num(&at, a, "ms", errors).map(|ms| Action::Advance(ms as u64)),
+            "warp" => need_num(&at, a, "ms", errors).map(|ms| Action::Warp(ms as u64)),
             "activate" => {
                 let times = a.get("times").and_then(Json::num).unwrap_or(1.0) as u32;
                 target(&at, a.get("target"), errors).map(|t| Action::Activate(t, times))
@@ -700,6 +703,7 @@ impl Case {
         match a {
             Action::Navigate(u) => format!("navigate {}", self.url(u)),
             Action::Advance(ms) => format!("advance {ms}"),
+            Action::Warp(ms) => format!("warp {ms}"),
             Action::Activate(target @ Target::Verify(_), times) => {
                 format!("activate {times} {}", t(target))
             }
@@ -1381,5 +1385,32 @@ mod tests {
         let (ok, msg) = prop.check(&[("a", &present_a), ("b", &diff_b)]);
         assert!(!ok);
         assert!(msg.contains("differs"));
+    }
+
+    #[test]
+    fn warp_and_advance_emit_distinct_commands() {
+        let c = parse_case(
+            r#"{
+                "case": "warp-vs-advance",
+                "world": { "snapshot": "target/snap-warm", "base": "http://127.0.0.1:3100" },
+                "actions": [
+                    { "do": "advance", "ms": 10000 },
+                    { "do": "warp", "ms": 7200000 }
+                ]
+            }"#,
+        );
+        let branches = c.branch_lines();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(
+            branches[0].1,
+            vec![
+                "netwatch",
+                "advance 10000",
+                "settle",
+                "warp 7200000",
+                "settle",
+                "offsite"
+            ]
+        );
     }
 }
