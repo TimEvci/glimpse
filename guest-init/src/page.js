@@ -100,16 +100,22 @@
       e.click();
       return "clicked";
     }
-    e.scrollIntoView({ block: "center", inline: "center" });
-    const a = e.getBoundingClientRect();
-    await frame();
-    await frame();
-    const r = e.getBoundingClientRect();
-    if (a.x !== r.x || a.y !== r.y || a.width !== r.width || a.height !== r.height) return "moving " + describe(t);
-    const x = r.x + r.width / 2;
-    const y = r.y + r.height / 2;
-    const hit = document.elementFromPoint(x, y);
-    if (!hit || !(hit === e || e.contains(hit))) return `covered by <${hit ? hit.tagName.toLowerCase() : "nothing"}> ` + describe(t);
+    let r = e.getBoundingClientRect();
+    const inView = r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth;
+    let x = r.x + r.width / 2;
+    let y = r.y + r.height / 2;
+    let hit = inView ? document.elementFromPoint(x, y) : null;
+    if (!inView || !hit || !(hit === e || e.contains(hit))) {
+      e.scrollIntoView({ block: "center", inline: "center" });
+      const a = e.getBoundingClientRect();
+      await frame();
+      r = e.getBoundingClientRect();
+      if (a.x !== r.x || a.y !== r.y || a.width !== r.width || a.height !== r.height) return "moving " + describe(t);
+      x = r.x + r.width / 2;
+      y = r.y + r.height / 2;
+      hit = document.elementFromPoint(x, y);
+      if (!hit || !(hit === e || e.contains(hit))) return `covered by <${hit ? hit.tagName.toLowerCase() : "nothing"}> ` + describe(t);
+    }
     return x + "," + y;
   }
   function select(t) {
@@ -235,40 +241,89 @@
         return "unknown check " + c.expect;
     }
   }
+  const QUIET_MS = 50;
   let mutations = 0;
+  let lastMutation = -Infinity;
+  let popupUrl = "";
   let observing = false;
+  const docBusy = (d) =>
+    d.readyState !== "complete" ||
+    d.fonts.status !== "loaded" ||
+    d.documentElement?.getAttribute("data-ready") === "false" ||
+    Boolean(d.querySelector('[aria-busy="true"], [data-skeleton]'));
+  function popupState() {
+    const p = window.__glimpsePopup;
+    try {
+      if (p && !p.closed) {
+        if (!p.document || !p.document.documentElement) {
+          return { extra: ["popup"], busy: true };
+        }
+        const ready = p.document.documentElement.getAttribute("data-ready") ?? "";
+        const extra = ["popup", p.location.href, p.document.readyState, ready, p.document.documentElement.outerHTML.length];
+        const busy = docBusy(p.document) || (popupUrl !== "about:blank" && p.location.href === "about:blank");
+        return { extra, busy };
+      }
+    } catch (e) {
+      return { extra: ["popup", "unreadable"], busy: true };
+    }
+    return { extra: [], busy: false };
+  }
   async function quiet() {
     if (!observing) {
       observing = true;
+      lastMutation = performance.now();
       new MutationObserver((list) => {
         mutations += list.length;
+        lastMutation = performance.now();
       }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
     }
+    const startMutations = mutations;
+    const startHref = location.href;
+    let pop = popupState();
+    if (docBusy(document) || pop.busy) {
+      const ready = document.documentElement?.getAttribute("data-ready") ?? "";
+      const reasons = [];
+      if (pop.busy) reasons.push("popup");
+      if (docBusy(document)) reasons.push("doc");
+      return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, "busy(" + reasons.join(",") + ") " + performance.now()].join(" ");
+    }
+    await Promise.race([new Promise((r) => requestAnimationFrame(r)), new Promise((r) => setTimeout(r, 100))]);
     const idle = await new Promise((r) => {
-      const t = setTimeout(() => r(false), 1000);
+      const t = setTimeout(() => r(false), 200);
       requestIdleCallback(() => {
         clearTimeout(t);
         r(true);
       });
     });
-    await Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 100))]);
-    const p = window.__glimpsePopup;
-    let extra = [];
-    try {
-      if (p && !p.closed && p.document) extra = [p.location.href, p.document.readyState, p.document.documentElement.outerHTML.length];
-    } catch (e) {
-      extra = ["popup unreadable"];
+    const settleStart = performance.now();
+    const waitCap = settleStart + 1000;
+    while (performance.now() < waitCap) {
+      const ref = Math.max(settleStart, lastMutation);
+      const since = performance.now() - ref;
+      if (since >= QUIET_MS) break;
+      if (docBusy(document) || popupState().busy || location.href !== startHref) break;
+      await new Promise((r) => setTimeout(r, Math.ceil(QUIET_MS - since) + 1));
     }
-    const busy = !idle || document.fonts.status !== "loaded" || document.readyState !== "complete" || document.querySelector('[aria-busy="true"]');
-    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, mutations, ...extra, busy ? "busy " + performance.now() : "idle"].join(" ");
+    pop = popupState();
+    const ready = document.documentElement?.getAttribute("data-ready") ?? "";
+    const reasons = [];
+    if (!idle) reasons.push("idle");
+    if (pop.busy) reasons.push("popup");
+    if (mutations !== startMutations) reasons.push("mut");
+    if (location.href !== startHref) reasons.push("href");
+    if (performance.now() - lastMutation < QUIET_MS) reasons.push("recent");
+    if (docBusy(document)) reasons.push("doc");
+    return [performance.timeOrigin, location.href, document.readyState, document.fonts.status, ready, mutations, ...pop.extra, reasons.length ? "busy(" + reasons.join(",") + ") " + performance.now() : "idle"].join(" ");
   }
   function popup(url) {
+    popupUrl = url;
     window.__glimpsePopup = window.open(url, "_blank");
     return window.__glimpsePopup ? "ok" : "blocked";
   }
   function closePopup() {
     if (window.__glimpsePopup) window.__glimpsePopup.close();
     window.__glimpsePopup = null;
+    popupUrl = "";
     return "ok";
   }
   Object.defineProperty(window, "__glimpse", { value: { find, one, point, select, setValue, upload, check, quiet, popup, closePopup }, enumerable: false });

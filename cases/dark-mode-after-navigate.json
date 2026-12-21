@@ -1,0 +1,26 @@
+{
+  "case": "dark mode class after navigate",
+  "world": {
+    "snapshot": "target/qs-admin",
+    "base": "http://127.0.0.1:3100"
+  },
+  "actions": [
+    {
+      "do": "navigate",
+      "url": "/invoices/inv_0003"
+    },
+    {
+      "do": "media",
+      "color_scheme": "dark",
+      "reduced_motion": "reduce"
+    },
+    {
+      "expect": "attr",
+      "target": {
+        "page": true
+      },
+      "name": "class",
+      "has_word": "dark"
+    }
+  ]
+}

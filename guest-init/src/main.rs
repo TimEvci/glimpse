@@ -367,9 +367,17 @@ impl Browser {
                 }
             }
             "Network.responseReceived" | "Network.dataReceived" => {
-                if let Some(r) = id().and_then(|id| self.inflight.get_mut(&id)) {
-                    r.responded |= method == "Network.responseReceived";
-                    r.last = Instant::now();
+                if let Some(id) = id() {
+                    if method == "Network.responseReceived"
+                        && m.contains("\"mimeType\":\"text/event-stream\"")
+                    {
+                        self.inflight.remove(&id);
+                        self.net_active = Instant::now();
+                    } else if let Some(r) = self.inflight.get_mut(&id) {
+                        r.responded |= method == "Network.responseReceived";
+                        r.last = Instant::now();
+                        self.net_active = Instant::now();
+                    }
                 }
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
@@ -556,6 +564,21 @@ impl Browser {
         }
     }
 
+    fn active_inflight(&self) -> bool {
+        self.inflight
+            .values()
+            .any(|r| !r.responded || r.last.elapsed() < STREAM_IDLE_WINDOW)
+    }
+
+    fn network_waiting(&self) -> bool {
+        self.active_inflight() || self.net_active.elapsed() < SETTLE_WINDOW
+    }
+
+    fn settle_done(&self, q: &str, last: &str) -> bool {
+        let has_popup = q.contains(" popup ");
+        !self.network_waiting() && q.ends_with(" idle") && (!has_popup || q == last)
+    }
+
     fn settle(&mut self, kmsg: &mut File) -> Option<()> {
         let until = Instant::now() + Duration::from_secs(30);
         let mut last = String::new();
@@ -564,19 +587,20 @@ impl Browser {
             while let Ok(m) = self.cdp_in.try_recv() {
                 self.on_event(&m);
             }
-            let q = self
-                .eval_str("__glimpse.quiet()", false)
-                .unwrap_or_default();
-            rounds += 1;
-            let waiting = self
-                .inflight
-                .values()
-                .any(|r| !r.responded || r.last.elapsed() < SETTLE_WINDOW);
-            if !waiting && q == last && q.ends_with(" idle") {
-                log(kmsg, &format!("settled after {rounds} rounds"));
-                return Some(());
+            if !self.active_inflight() {
+                let q = self
+                    .eval_str("__glimpse.quiet()", false)
+                    .unwrap_or_default();
+                while let Ok(m) = self.cdp_in.try_recv() {
+                    self.on_event(&m);
+                }
+                rounds += 1;
+                if self.settle_done(&q, &last) {
+                    log(kmsg, &format!("settled after {rounds} rounds"));
+                    return Some(());
+                }
+                last = q;
             }
-            last = q;
             if Instant::now() >= until {
                 let urls: Vec<&str> = self
                     .inflight
@@ -1065,7 +1089,8 @@ impl Browser {
     }
 }
 
-const SETTLE_WINDOW: Duration = Duration::from_millis(400);
+const SETTLE_WINDOW: Duration = Duration::from_millis(50);
+const STREAM_IDLE_WINDOW: Duration = Duration::from_millis(400);
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
@@ -1724,5 +1749,74 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert!(a.contains("window.__glimpse"));
         assert!(!a.contains('\n'));
+    }
+
+    #[test]
+    fn streaming_response_stays_waiting_beyond_settle_window() {
+        let (mut browser, _tx, _sink) = test_browser();
+        browser.on_event(
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"1","loaderId":"l1","request":{"url":"http://127.0.0.1:3100/dashboard"}}}"#,
+        );
+        browser.on_event(
+            r#"{"method":"Network.responseReceived","params":{"requestId":"1","response":{"mimeType":"text/x-component"}}}"#,
+        );
+        let past = Instant::now() - Duration::from_millis(120);
+        browser.inflight.get_mut("1").unwrap().last = past;
+        browser.net_active = past;
+        assert!(browser.network_waiting());
+
+        browser.on_event(r#"{"method":"Network.loadingFinished","params":{"requestId":"1"}}"#);
+        browser.net_active = Instant::now() - Duration::from_millis(60);
+        assert!(!browser.network_waiting());
+        let _ = browser.child.wait();
+    }
+
+    #[test]
+    fn event_stream_response_is_removed_from_inflight() {
+        let (mut browser, _tx, _sink) = test_browser();
+        browser.on_event(
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"2","loaderId":"l1","request":{"url":"http://127.0.0.1:3100/api/events"}}}"#,
+        );
+        assert!(browser.inflight.contains_key("2"));
+        browser.net_active = Instant::now() - Duration::from_millis(100);
+        browser.on_event(
+            r#"{"method":"Network.responseReceived","params":{"requestId":"2","response":{"mimeType":"text/event-stream"}}}"#,
+        );
+        assert!(!browser.inflight.contains_key("2"));
+        assert!(browser.network_waiting());
+        let _ = browser.child.wait();
+    }
+
+    #[test]
+    fn settle_done_allows_single_idle_round_and_requires_two_for_popup() {
+        let (mut browser, _tx, _sink) = test_browser();
+        browser.net_active = Instant::now() - Duration::from_millis(100);
+        let plain = "0 http://127.0.0.1:3100/dashboard complete loaded true 4 idle";
+        assert!(browser.settle_done(plain, ""));
+
+        let busy = "0 http://127.0.0.1:3100/login complete loaded true 84 busy(idle) 100.0";
+        assert!(!browser.settle_done(busy, busy));
+
+        let popup = "0 http://127.0.0.1:3100/invoices complete loaded true 4 popup http://127.0.0.1:3100/invoices/inv_0011 complete true 1200 idle";
+        assert!(!browser.settle_done(popup, ""));
+        assert!(browser.settle_done(popup, popup));
+        let _ = browser.child.wait();
+    }
+
+    #[test]
+    fn top_level_navigation_clears_stale_inflight_and_page_js_ready() {
+        let (mut browser, _tx, _sink) = test_browser();
+        browser.page_js_ready = true;
+        browser.on_event(
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"old","loaderId":"l1","request":{"url":"http://127.0.0.1:3100/dashboard"}}}"#,
+        );
+        assert!(browser.active_inflight());
+
+        browser.on_event(
+            r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"f1","loaderId":"l2","url":"http://127.0.0.1:3100/login"}}}"#,
+        );
+        assert!(!browser.page_js_ready);
+        assert!(!browser.active_inflight());
+        let _ = browser.child.wait();
     }
 }
