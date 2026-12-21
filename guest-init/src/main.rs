@@ -45,7 +45,6 @@ const PUT: u64 = BROWSER | 5;
 const TREEHASH: u64 = BROWSER | 6;
 const INBOX: usize = 16 << 20;
 const DEV_WARP_WORD: usize = 9;
-const WARP_MIN_MS: u64 = 10_000;
 const SETTLE_MS: u64 = 2000;
 const BROWSER_SETTLE_MS: u64 = 2000;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -783,15 +782,13 @@ impl Browser {
                 )?;
                 self.wait_event("Page.loadEventFired")
             }
-            "advance" => {
+            "advance" => self.advance_wait(kmsg, Duration::from_millis(rest.parse().ok()?)),
+            "warp" => {
                 let ms: u64 = rest.parse().ok()?;
-                if ms >= WARP_MIN_MS {
-                    set_warp(ms);
-                    let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
-                    set_warp(0);
-                    return ok;
-                }
-                self.advance_wait(kmsg, Duration::from_millis(ms))
+                set_warp(ms);
+                let ok = self.advance_wait(kmsg, Duration::from_millis(ms));
+                set_warp(0);
+                ok
             }
             "activate" => {
                 let (times, rest) = rest.split_once(' ')?;

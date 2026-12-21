@@ -921,6 +921,7 @@ impl<B: Backend> Vm<B> {
         let tail = REG_CPSR as usize + 1 + 64 + sysregs::SYS_REGS.len() * 2;
         self.cpu.set_timer_masked(v[tail] != 0);
         self.set_guest_now(v[tail + 1]);
+        self.warp_until = 0;
         rejected
     }
 
@@ -1331,7 +1332,6 @@ fn worlds(args: &[String]) -> ExitCode {
         vm.results.clear();
         vm.captured.clear();
         vm.done = false;
-        vm.warp_until = 0;
         vm.started = t0;
         vm.ready_at = None;
         vm.stats = Stats::default();
@@ -1971,6 +1971,16 @@ mod tests {
         real.dev_write(DEV_WARP, 7_200_000);
         assert_eq!(real.warp_until, 0);
         assert_eq!(real.guest_now(), real_start);
+    }
+
+    #[test]
+    fn set_cpu_state_clears_armed_clock_warp() {
+        let mut vm = Vm::<FakeBackend>::new(std::ptr::null_mut(), Clock::Jump, Instant::now());
+        let saved = vm.cpu_state();
+        vm.dev_write(DEV_WARP, 7_200_000);
+        assert_ne!(vm.warp_until, 0);
+        vm.set_cpu_state(&saved);
+        assert_eq!(vm.warp_until, 0);
     }
 
     struct StallBackend;
