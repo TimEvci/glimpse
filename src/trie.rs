@@ -82,8 +82,9 @@ impl Tokens {
     }
 }
 
-fn leaf_frames(stem: &str, branch: &str) -> PathBuf {
-    PathBuf::from("target/case-frames").join(stem).join(branch)
+fn leaf_frames(stem: &str, branch: &str, forked: bool) -> PathBuf {
+    let dir = PathBuf::from("target/case-frames").join(stem);
+    if forked { dir.join(branch) } else { dir }
 }
 
 fn build_tree(files: &[String], cases: &[&case::Case]) -> (Tree, Vec<(String, usize)>) {
@@ -95,6 +96,7 @@ fn build_tree(files: &[String], cases: &[&case::Case]) -> (Tree, Vec<(String, us
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let forked = !c.forks.is_empty();
         for (branch, lines) in c.branch_lines() {
             worlds
                 .entry(c.snapshot.clone())
@@ -103,7 +105,7 @@ fn build_tree(files: &[String], cases: &[&case::Case]) -> (Tree, Vec<(String, us
             leaves.push(Leaf {
                 case: i,
                 needles: c.memory_needles(&branch),
-                frames: leaf_frames(&stem, &branch),
+                frames: leaf_frames(&stem, &branch, forked),
                 branch,
                 cost: cost(&lines),
                 lines,
@@ -481,5 +483,26 @@ mod tests {
         assert_ne!(frame_dirs[0], frame_dirs[1]);
         assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/once")));
         assert!(frame_dirs.contains(&&PathBuf::from("target/case-frames/pay-double-click/twice")));
+    }
+
+    #[test]
+    fn single_branch_uses_case_frame_dir() {
+        let json = json::Json::parse(
+            r#"{
+                "case": "dashboard",
+                "world": { "snapshot": "target/snap-warm", "base": "http://127.0.0.1:3100" },
+                "actions": [{ "do": "navigate", "url": "/dashboard" }, { "do": "save", "name": "final" }]
+            }"#,
+        )
+        .expect("valid JSON");
+        let c = case::Case::from_json(&json).expect("valid case");
+        let files = vec!["cases/dashboard-desktop-light.json".to_string()];
+        let (tree, roots) = build_tree(&files, &[&c]);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(tree.leaves.len(), 1);
+        assert_eq!(
+            tree.leaves[0].frames,
+            PathBuf::from("target/case-frames/dashboard-desktop-light")
+        );
     }
 }
