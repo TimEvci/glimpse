@@ -22,12 +22,12 @@ Glimpse makes the agent check loop for web apps faster than a human could notice
 | --- | --- | --- |
 | Glimpse on free `ubuntu-latest` | does not run; only `probes/kvm` | full CI job, push to green verdicts, under 60 s including setup |
 | Full Quayside suite on `ubuntu-latest` | does not run | under 2 s wall |
-| Full Quayside e2e suite, 28 cases, warm worlds | 12.9 s wall | under 0.5 s |
-| 27 cases without the 2-hour clock move | 3.0 s wall, 22 CPU s | under 0.2 s wall, under 1 CPU s |
+| Full Quayside e2e suite, 28 cases, warm worlds | 11.2 s wall, 29 CPU s | under 0.5 s |
+| 27 cases without the 2-hour clock move | 2.7 s wall, 18.5 CPU s | under 0.2 s wall, under 1 CPU s |
 | Code change to all verdicts (build, layers, cases) | about 21 s | under 1 s |
 | Guest time moved per host second, idle world | about 550x | 1,000,000x |
 | Flaky verdicts | not measured past 3 runs | 0 in 10,000 runs, byte-identical frames |
-| Planted bugs caught | 2 of 2 worlds, 13 of 13 wrong expectations | every mutant of every case caught |
+| Planted bugs caught | 2 of 2 worlds, 12 of 13 wrong expectations (one mutant is invalid, #23) | every mutant of every case caught |
 | Hosts | macOS Hypervisor.framework | also Linux KVM at parity, same verdicts |
 | Test format | Glimpse JSON cases | also unchanged Playwright specs in the VM under the jump clock |
 
